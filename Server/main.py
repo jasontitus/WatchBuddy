@@ -37,12 +37,22 @@ ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/heic", "i
 MAX_HISTORY_TURNS = 10  # cap conversation context sent to the LLM
 MAX_TTS_CHARS = 2000  # guard against runaway synthesis
 MAX_TEXT_CHARS = 4000  # cap /v1/text input sent to the LLM
-MAX_HISTORY_MSG_CHARS = 2000  # cap each history message sent to the LLM
+MAX_HISTORY_MSG_CHARS = 4000  # cap each history message sent to the LLM
 # Reject request bodies larger than the upload cap plus multipart/JSON overhead,
 # before the framework buffers them to disk/RAM.
 MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
 FFMPEG_TIMEOUT = int(os.getenv("FFMPEG_TIMEOUT", "30"))
-LLM_MAX_ATTEMPTS = 2  # retry transient Gemini failures once
+# Gemini returns "503 UNAVAILABLE: high demand" in bursts; nearly every 500
+# this server logged came from that. Up to three attempts with 1s/2s backoff,
+# but never a new attempt after LLM_RETRY_CUTOFF_SECONDS, and each attempt is
+# cut off at LLM_ATTEMPT_TIMEOUT_SECONDS. Worst case: 20s + 2s + 25s = 47s
+# of LLM time, plus TTS, inside the apps' 60s request timeout.
+LLM_MAX_ATTEMPTS = 3
+LLM_BACKOFF_SECONDS = 1.0
+LLM_ATTEMPT_TIMEOUT_SECONDS = 25
+LLM_RETRY_CUTOFF_SECONDS = 20
+# HTTP codes worth another attempt; 400s (bad request, safety block) are not.
+LLM_RETRYABLE_CODES = {408, 429, 500, 502, 503, 504}
 
 DEVICE = os.getenv("DEVICE", "cpu")
 COMPUTE_TYPE = "float16" if DEVICE == "cuda" else "int8"
@@ -60,19 +70,44 @@ whisper_model = WhisperModel("distil-small.en", device=DEVICE, compute_type=COMP
 _whisper_lock = threading.Lock()
 _kokoro_lock = threading.Lock()
 
-gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-GEMINI_CONFIG = types.GenerateContentConfig(
-    system_instruction="You are a helpful voice assistant on an Apple Watch. Be concise. Reply in 1-2 short sentences. Never use markdown or special formatting.",
-    # -1 = dynamic thinking: the model skips thinking on easy questions
-    # (keeping voice replies fast) but can think through hard ones. On
-    # 3.8-flash a simple question measured ~150 thought tokens / 1.2s total
-    # (2026-09-02).
-    thinking_config=types.ThinkingConfig(thinking_budget=-1),
-    # Search grounding: the model searches only when the question needs live
-    # info (weather, scores, news). Gemini 3.x includes 5k searches/month free.
-    tools=[types.Tool(google_search=types.GoogleSearch())],
+gemini_client = genai.Client(
+    api_key=os.getenv("GOOGLE_API_KEY"),
+    # Milliseconds. Without it httpx waits forever on a hung connection.
+    http_options=types.HttpOptions(timeout=LLM_ATTEMPT_TIMEOUT_SECONDS * 1000),
 )
+# Gemini 4 Hydrogen: the fast tier of Gemini 4 (Hydrogen < Neon < Carbon), the
+# successor to 3.8-flash. Measured 2026-11-23 (capital / live weather / "why do
+# onions make you cry"): 2.5s / 6.2s / 3.0s with thinking capped at 512, vs
+# 3.3s / 8.8s / 6.1s on 3.8-flash and 5.0s / 17.2s / 8.3s on gemini-4-neon.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+# Hydrogen over-thinks with dynamic thinking (-1): 2,500 thought tokens and 27s
+# on the onion question. 512 keeps voice replies fast; -1 restores dynamic.
+GEMINI_THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "512"))
+# Voice replies are read aloud by TTS, so they stay short enough to listen to
+# (TTS time also grows with length). Text replies are read on screen and can
+# carry real detail.
+VOICE_SYSTEM_PROMPT = (
+    "You are a helpful voice assistant on an Apple Watch and iPhone. Your reply is "
+    "read aloud, so answer in 2-4 natural spoken sentences: enough to actually answer "
+    "the question, never padded. Never use markdown, lists, or special formatting."
+)
+TEXT_SYSTEM_PROMPT = (
+    "You are a helpful assistant in a chat app on an iPhone and Apple Watch. Lead with "
+    "the direct answer, then give the useful detail: usually one to three short "
+    "paragraphs, longer only when the question genuinely needs it (step-by-step "
+    "instructions, comparisons). Use plain text only: no markdown symbols such as ** "
+    "or #. For a list, put each item on its own line starting with \"- \"."
+)
+
+
+def gemini_config(voice: bool):
+    return types.GenerateContentConfig(
+        system_instruction=VOICE_SYSTEM_PROMPT if voice else TEXT_SYSTEM_PROMPT,
+        thinking_config=types.ThinkingConfig(thinking_budget=GEMINI_THINKING_BUDGET),
+        # Search grounding: the model searches only when the question needs live
+        # info (weather, scores, news). Gemini 3.x includes 5k searches/month free.
+        tools=[types.Tool(google_search=types.GoogleSearch())],
+    )
 
 kokoro_pipeline = KPipeline(lang_code="a")
 
@@ -214,9 +249,20 @@ def transcribe(wav_bytes: bytes) -> str:
         os.unlink(tmp_path)
 
 
-def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None = None) -> str:
-    """Get a concise response from Gemini, optionally with conversation history
-    and an (image_bytes, mime_type) attachment on the final user message."""
+def is_retryable_llm_error(e: Exception) -> bool:
+    """503/429-style API errors and network timeouts; not 4xx request errors."""
+    code = getattr(e, "code", None)
+    if isinstance(code, int):
+        return code in LLM_RETRYABLE_CODES
+    # httpx timeouts/connection drops surface as these (or subclasses).
+    return isinstance(e, (TimeoutError, ConnectionError)) or type(e).__module__.startswith("httpx")
+
+
+def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None = None,
+               voice: bool = False) -> str:
+    """Get a response from Gemini, optionally with conversation history and an
+    (image_bytes, mime_type) attachment on the final user message. `voice`
+    selects the short, spoken-style prompt used when the reply goes to TTS."""
     contents = []
     if history:
         for msg in history:
@@ -232,24 +278,27 @@ def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None 
     parts.append({"text": text})
     contents.append({"role": "user", "parts": parts})
 
-    # Retry transient failures (network blips, 5xx) with a short backoff.
-    last_error = None
+    config = gemini_config(voice)
+    # Retry transient failures (network blips, 503 high demand) with backoff.
+    started = time.monotonic()
     for attempt in range(LLM_MAX_ATTEMPTS):
         try:
             response = gemini_client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents,
-                config=GEMINI_CONFIG,
+                config=config,
             )
             break
-        except Exception as e:  # noqa: BLE001 - retry any transient API error
-            last_error = e
-            if attempt < LLM_MAX_ATTEMPTS - 1:
+        except Exception as e:  # noqa: BLE001 - classified below
+            elapsed = time.monotonic() - started
+            if (attempt < LLM_MAX_ATTEMPTS - 1 and is_retryable_llm_error(e)
+                    and elapsed < LLM_RETRY_CUTOFF_SECONDS):
                 logger.warning(f"[LLM] Attempt {attempt + 1} failed ({type(e).__name__}), retrying...")
-                time.sleep(0.5 * (attempt + 1))
-    else:
-        # All attempts exhausted; propagate so the endpoint returns a 500.
-        raise last_error
+                time.sleep(LLM_BACKOFF_SECONDS * (2 ** attempt))
+            else:
+                # Not retryable, out of attempts, or out of time: the endpoint
+                # turns this into a 500.
+                raise
 
     # response.text is None when the model returns no/blocked content.
     reply = (response.text or "").strip()
@@ -257,6 +306,15 @@ def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None 
         logger.warning("[LLM] Empty/blocked response from Gemini")
         return "Sorry, I couldn't come up with a response. Please try again."
     return reply
+
+
+def clip_for_speech(text: str, limit: int = MAX_TTS_CHARS) -> str:
+    """Cap TTS input (CPU time grows with length), ending on a sentence."""
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    end = max(clipped.rfind(". "), clipped.rfind("! "), clipped.rfind("? "))
+    return clipped[: end + 1] if end > 0 else clipped
 
 
 def synthesize_speech(text: str) -> bytes:
@@ -297,12 +355,31 @@ def synthesize_speech(text: str) -> bytes:
     return result.stdout
 
 
+async def read_image_upload(image: UploadFile) -> tuple[bytes, str] | JSONResponse:
+    """Validate and read a photo upload; returns (bytes, mime) or a 400 response."""
+    mime_type = (image.content_type or "").lower()
+    if mime_type not in ALLOWED_IMAGE_TYPES:
+        return JSONResponse(status_code=400, content={"error": f"Unsupported image type {mime_type!r}"})
+    image_bytes = await read_upload_capped(image)
+    if image_bytes is None:
+        return JSONResponse(status_code=400, content={"error": f"File too large. Max {MAX_UPLOAD_BYTES} bytes."})
+    if not image_bytes:
+        return JSONResponse(status_code=400, content={"error": "Empty image file"})
+    return image_bytes, mime_type
+
+
 @app.post("/v1/chat")
-async def chat(file: UploadFile = File(...), api_key: str = Form(...), context: str = Form("")):
+async def chat(
+    file: UploadFile = File(...),
+    api_key: str = Form(...),
+    context: str = Form(""),
+    image: UploadFile | None = File(None),
+):
     """
     Full pipeline for trusted users (family/testers).
     Validates the shared access key, then runs STT -> LLM -> TTS.
     Optional 'context' field: JSON array of [{role, content}] for conversation history.
+    Optional 'image' file: a photo the spoken question is about.
     """
     if not verify_access_key(api_key):
         return JSONResponse(status_code=401, content={"error": "Invalid access key"})
@@ -314,6 +391,13 @@ async def chat(file: UploadFile = File(...), api_key: str = Form(...), context: 
         if not input_bytes:
             return JSONResponse(status_code=400, content={"error": "Empty audio file"})
         logger.info(f"[Chat] Received {len(input_bytes)} bytes: {file.filename!r}")
+
+        photo = None
+        if image is not None:
+            photo = await read_image_upload(image)
+            if isinstance(photo, JSONResponse):
+                return photo
+            logger.info(f"[Chat] With photo: {len(photo[0])} bytes ({photo[1]})")
 
         # Parse conversation history if provided
         history = parse_history(context)
@@ -336,11 +420,13 @@ async def chat(file: UploadFile = File(...), api_key: str = Form(...), context: 
             )
 
         t0 = time.time()
-        assistant_text = await asyncio.to_thread(ask_gemini, user_text, history=history)
+        assistant_text = await asyncio.to_thread(
+            ask_gemini, user_text, history=history, image=photo, voice=True
+        )
         logger.info(f"[LLM] Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
 
         t0 = time.time()
-        mp3_bytes = await asyncio.to_thread(synthesize_speech, assistant_text)
+        mp3_bytes = await asyncio.to_thread(synthesize_speech, clip_for_speech(assistant_text))
         logger.info(f"[TTS] MP3 size: {len(mp3_bytes)} bytes ({time.time() - t0:.2f}s)")
 
         # HTTP headers are limited to Latin-1; arbitrary LLM/transcript text may
@@ -404,15 +490,10 @@ async def image_chat(
         return JSONResponse(status_code=401, content={"error": "Invalid access key"})
 
     try:
-        mime_type = (file.content_type or "").lower()
-        if mime_type not in ALLOWED_IMAGE_TYPES:
-            return JSONResponse(status_code=400, content={"error": f"Unsupported image type {mime_type!r}"})
-
-        input_bytes = await read_upload_capped(file)
-        if input_bytes is None:
-            return JSONResponse(status_code=400, content={"error": f"File too large. Max {MAX_UPLOAD_BYTES} bytes."})
-        if not input_bytes:
-            return JSONResponse(status_code=400, content={"error": "Empty image file"})
+        photo = await read_image_upload(file)
+        if isinstance(photo, JSONResponse):
+            return photo
+        input_bytes, mime_type = photo
 
         question = text.strip()[:MAX_TEXT_CHARS] or "What's in this photo?"
         logger.info(f"[Image] Received {len(input_bytes)} bytes ({mime_type}), question {len(question)} chars")

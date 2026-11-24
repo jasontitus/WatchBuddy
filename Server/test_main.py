@@ -29,6 +29,7 @@ os.environ.setdefault("GOOGLE_API_KEY", "fake-key")
 
 import io
 import json
+import pathlib
 from urllib.parse import unquote
 import pytest
 from fastapi.testclient import TestClient
@@ -39,6 +40,14 @@ client = TestClient(app)
 
 VALID_KEY = os.environ["ACCESS_KEY"]
 FAKE_AUDIO = b"\x00\x01\x02\x03" * 100  # 400 bytes of fake audio
+
+
+class FakeAPIError(Exception):
+    """Stands in for google.genai.errors.APIError, which carries `.code`."""
+
+    def __init__(self, code):
+        super().__init__(f"{code} error")
+        self.code = code
 
 
 # ──────────────────────────────────────────────
@@ -627,7 +636,7 @@ class TestAskGemini:
         ok = MagicMock()
         ok.text = "recovered"
         mock_client.models.generate_content.side_effect = [
-            RuntimeError("transient 503"),
+            FakeAPIError(503),
             ok,
         ]
         result = ask_gemini("Hello")
@@ -639,8 +648,8 @@ class TestAskGemini:
     def test_ask_gemini_raises_after_exhausting_retries(self, mock_client, _sleep):
         """Persistent failure should propagate (endpoint maps it to 500)."""
         from main import ask_gemini, LLM_MAX_ATTEMPTS
-        mock_client.models.generate_content.side_effect = RuntimeError("down")
-        with pytest.raises(RuntimeError):
+        mock_client.models.generate_content.side_effect = FakeAPIError(503)
+        with pytest.raises(FakeAPIError):
             ask_gemini("Hello")
         assert mock_client.models.generate_content.call_count == LLM_MAX_ATTEMPTS
 
@@ -784,3 +793,194 @@ class TestBoundaryEdgeCases:
     def test_chat_wrong_method_returns_405(self):
         r = client.get("/v1/chat")
         assert r.status_code == 405
+
+
+# ──────────────────────────────────────────────
+# Answer length, Gemini retries, voice + photo
+# ──────────────────────────────────────────────
+
+FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 200
+
+
+class TestAnswerStyle:
+    @patch("main.gemini_client")
+    def test_text_answers_use_long_form_prompt(self, mock_client):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        with patch("main.types.GenerateContentConfig") as cfg:
+            main.ask_gemini("Explain tides")
+        prompt = cfg.call_args.kwargs["system_instruction"]
+        assert prompt == main.TEXT_SYSTEM_PROMPT
+        assert "1-2 short sentences" not in prompt
+
+    @patch("main.gemini_client")
+    def test_voice_answers_use_spoken_prompt(self, mock_client):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        with patch("main.types.GenerateContentConfig") as cfg:
+            main.ask_gemini("Explain tides", voice=True)
+        assert cfg.call_args.kwargs["system_instruction"] == main.VOICE_SYSTEM_PROMPT
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="Hi!")
+    @patch("main.transcribe", return_value="Hi")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat_requests_voice_style(self, _t, _s, mock_llm, _tts):
+        client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                    data={"api_key": VALID_KEY})
+        assert mock_llm.call_args.kwargs["voice"] is True
+
+    @patch("main.ask_gemini", return_value="A longer answer.")
+    def test_text_chat_requests_text_style(self, mock_llm):
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY})
+        assert r.status_code == 200
+        assert not mock_llm.call_args.kwargs.get("voice", False)
+
+
+class TestGeminiBackoff:
+    @patch("main.time.sleep", return_value=None)
+    @patch("main.gemini_client")
+    def test_survives_two_consecutive_503s(self, mock_client, mock_sleep):
+        from main import ask_gemini
+        mock_client.models.generate_content.side_effect = [
+            FakeAPIError(503), FakeAPIError(503), MagicMock(text="finally"),
+        ]
+        assert ask_gemini("Hello") == "finally"
+        # Exponential backoff between attempts: 1s then 2s
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [1.0, 2.0]
+
+
+class TestChatWithPhoto:
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="That's a red bike.")
+    @patch("main.transcribe", return_value="What color is this?")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat_passes_photo_to_llm(self, _t, _s, mock_llm, _tts):
+        r = client.post(
+            "/v1/chat",
+            files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4"),
+                   "image": ("photo.jpg", FAKE_JPEG, "image/jpeg")},
+            data={"api_key": VALID_KEY},
+        )
+        assert r.status_code == 200
+        assert mock_llm.call_args.args[0] == "What color is this?"
+        assert mock_llm.call_args.kwargs["image"] == (FAKE_JPEG, "image/jpeg")
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="Hi")
+    @patch("main.transcribe", return_value="Hi")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat_without_photo_sends_no_image(self, _t, _s, mock_llm, _tts):
+        client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                    data={"api_key": VALID_KEY})
+        assert mock_llm.call_args.kwargs["image"] is None
+
+    @patch("main.ask_gemini")
+    @patch("main.transcode_to_wav")
+    def test_chat_rejects_non_image_photo(self, mock_transcode, mock_llm):
+        r = client.post(
+            "/v1/chat",
+            files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4"),
+                   "image": ("x.pdf", b"%PDF", "application/pdf")},
+            data={"api_key": VALID_KEY},
+        )
+        assert r.status_code == 400
+        mock_transcode.assert_not_called()
+        mock_llm.assert_not_called()
+
+
+class TestGeminiRetryPolicy:
+    @patch("main.time.sleep", return_value=None)
+    @patch("main.gemini_client")
+    def test_bad_request_is_not_retried(self, mock_client, mock_sleep):
+        from main import ask_gemini
+        mock_client.models.generate_content.side_effect = FakeAPIError(400)
+        with pytest.raises(FakeAPIError):
+            ask_gemini("Hello")
+        assert mock_client.models.generate_content.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch("main.time.sleep", return_value=None)
+    @patch("main.gemini_client")
+    def test_plain_exception_is_not_retried(self, mock_client, _sleep):
+        from main import ask_gemini
+        mock_client.models.generate_content.side_effect = ValueError("bad config")
+        with pytest.raises(ValueError):
+            ask_gemini("Hello")
+        assert mock_client.models.generate_content.call_count == 1
+
+    @patch("main.time.sleep", return_value=None)
+    @patch("main.gemini_client")
+    def test_timeout_is_retried(self, mock_client, _sleep):
+        from main import ask_gemini
+        mock_client.models.generate_content.side_effect = [TimeoutError(), MagicMock(text="ok")]
+        assert ask_gemini("Hello") == "ok"
+
+    @patch("main.time.sleep", return_value=None)
+    @patch("main.gemini_client")
+    def test_no_new_attempt_after_retry_cutoff(self, mock_client, _sleep):
+        """A slow first failure must not start another attempt that would
+        push the reply past the apps' request timeout."""
+        import main
+        mock_client.models.generate_content.side_effect = FakeAPIError(503)
+        clock = iter([0.0, main.LLM_RETRY_CUTOFF_SECONDS + 1])
+        with patch("main.time.monotonic", side_effect=lambda: next(clock)):
+            with pytest.raises(FakeAPIError):
+                main.ask_gemini("Hello")
+        assert mock_client.models.generate_content.call_count == 1
+
+    def test_worst_case_llm_time_fits_client_timeout(self):
+        import main
+        worst = (main.LLM_RETRY_CUTOFF_SECONDS
+                 + main.LLM_BACKOFF_SECONDS * 2 ** (main.LLM_MAX_ATTEMPTS - 2)
+                 + main.LLM_ATTEMPT_TIMEOUT_SECONDS)
+        assert worst <= 50  # leaves ~10s of the apps' 60s timeout for TTS
+
+
+class TestSpeechClip:
+    def test_short_text_unchanged(self):
+        from main import clip_for_speech
+        assert clip_for_speech("Hi there.") == "Hi there."
+
+    def test_long_text_ends_on_sentence(self):
+        from main import clip_for_speech
+        text = "One sentence here. " * 200
+        out = clip_for_speech(text, limit=100)
+        assert len(out) <= 100 and out.endswith(".")
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="Word. " * 1000)
+    @patch("main.transcribe", return_value="Hi")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat_caps_tts_input(self, _t, _s, _llm, mock_tts):
+        from main import MAX_TTS_CHARS
+        client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                    data={"api_key": VALID_KEY})
+        assert len(mock_tts.call_args.args[0]) <= MAX_TTS_CHARS
+
+
+class TestClientPromptsMatchServer:
+    """BYOK clients call the LLM directly with their own copy of the prompts."""
+
+    def _swift_prompt(self, name):
+        import re
+        swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
+        m = re.search(rf'static let {name} = "((?:[^"\\]|\\.)*)"', swift)
+        assert m, f"{name} not found in NetworkManager.swift"
+        return m.group(1).replace('\\"', '"')
+
+    def test_voice_prompt_in_sync(self):
+        import main
+        assert self._swift_prompt("voicePrompt") == main.VOICE_SYSTEM_PROMPT
+
+    def test_text_prompt_in_sync(self):
+        import main
+        assert self._swift_prompt("textPrompt") == main.TEXT_SYSTEM_PROMPT
+
+    def test_byok_model_and_thinking_budget_in_sync(self):
+        import re
+        import main
+        swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
+        assert re.search(r'static let geminiModel = "([^"]+)"', swift).group(1) == main.GEMINI_MODEL
+        budget = re.search(r'"thinkingBudget": (-?\d+)', swift).group(1)
+        assert int(budget) == main.GEMINI_THINKING_BUDGET

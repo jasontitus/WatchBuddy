@@ -1,12 +1,21 @@
 import PhotosUI
 import SwiftUI
 
+/// What the mic/speaker is doing. Whether a request is in flight is tracked
+/// separately (`isRequestInFlight`): typed questions can be answered while
+/// audio plays, and Play/Stop must never end a request.
 enum AppState {
     case idle
     case recording
-    case processing
     case playing
     case error
+}
+
+/// A question waiting for the one ahead of it to be answered.
+struct PendingSend: Identifiable {
+    let id = UUID()
+    let text: String
+    let image: UIImage?
 }
 
 struct ChatMessage: Identifiable {
@@ -34,6 +43,15 @@ struct ContentView: View {
     @State private var playingMessageID: UUID?
     @State private var photosPickerItem: PhotosPickerItem?
     @State private var attachedImage: UIImage?
+    @State private var showPhotoLibrary = false
+    @State private var showCamera = false
+    /// Questions sent while another is being answered; sent in order, each
+    /// with the previous answers as context.
+    @State private var pendingSends: [PendingSend] = []
+    /// Bumped on every request and on New Conversation, so a reply to a
+    /// conversation the user has since cleared is dropped.
+    @State private var requestID = 0
+    @State private var isRequestInFlight = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var isConfigured: Bool {
@@ -41,8 +59,9 @@ struct ContentView: View {
         return hasServer && hasApiKey
     }
 
-    private var isBusy: Bool {
-        appState == .recording || appState == .processing || appState == .playing
+    /// Mic is only offered when nothing else is using audio or the network.
+    private var canRecord: Bool {
+        !isRequestInFlight && (appState == .idle || appState == .error)
     }
 
     private var latestAudioMessageID: UUID? {
@@ -66,15 +85,18 @@ struct ContentView: View {
             // Chat messages
             ScrollViewReader { proxy in
                 ScrollView {
-                    if chatMessages.isEmpty && appState == .idle {
+                    if chatMessages.isEmpty && !isRequestInFlight && appState == .idle {
                         emptyStateView
                     } else {
                         LazyVStack(spacing: 12) {
                             ForEach(chatMessages) { message in
                                 chatBubble(message)
                             }
-                            if appState == .processing {
+                            if isRequestInFlight {
                                 thinkingIndicator
+                            }
+                            ForEach(pendingSends) { item in
+                                queuedBubble(item)
                             }
                         }
                         .padding(.vertical, 12)
@@ -83,8 +105,11 @@ struct ContentView: View {
                 .onChange(of: chatMessages.count) { _, _ in
                     scrollToBottom(proxy)
                 }
-                .onChange(of: appState) { _, state in
-                    if state == .processing {
+                .onChange(of: pendingSends.count) { _, _ in
+                    scrollToBottom(proxy)
+                }
+                .onChange(of: isRequestInFlight) { _, inFlight in
+                    if inFlight {
                         scrollToBottom(proxy)
                     }
                 }
@@ -115,16 +140,20 @@ struct ContentView: View {
             network.fetchAccessKeyHash()
         }
         .onChange(of: player.isPlaying) { _, playing in
-            if !playing && appState == .playing {
+            // Audio can finish while a typed question is still being answered,
+            // so clear the play button regardless of appState.
+            guard !playing else { return }
+            playingMessageID = nil
+            if appState == .playing {
                 appState = .idle
-                playingMessageID = nil
             }
         }
         .onChange(of: player.lastError) { _, err in
-            if let err = err, appState == .playing {
-                errorMessage = err
+            guard let err = err, playingMessageID != nil || appState == .playing else { return }
+            errorMessage = err
+            playingMessageID = nil
+            if appState == .playing {
                 appState = .error
-                playingMessageID = nil
             }
         }
         .onChange(of: recorder.lastError) { _, err in
@@ -144,16 +173,20 @@ struct ContentView: View {
                 playingMessageID = nil
             }
         }
+        .photosPicker(isPresented: $showPhotoLibrary, selection: $photosPickerItem, matching: .images)
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { image in attach(image) }
+                .ignoresSafeArea()
+        }
         .onChange(of: photosPickerItem) { _, item in
             guard let item else { return }
             item.loadTransferable(type: Data.self) { result in
                 DispatchQueue.main.async {
                     photosPickerItem = nil
                     if case .success(let data?) = result, let image = UIImage(data: data) {
-                        attachedImage = image
+                        attach(image)
                     } else {
                         errorMessage = "Could not load photo"
-                        appState = .error
                     }
                 }
             }
@@ -168,7 +201,8 @@ struct ContentView: View {
             Image(systemName: "bubble.left.and.bubble.right")
                 .font(.system(size: 48))
                 .foregroundColor(.secondary.opacity(0.5))
-            Text("Tap the mic to speak or type a message")
+            Text("Tap the mic to speak, type a message,\nor add a photo and ask about it")
+                .multilineTextAlignment(.center)
                 .font(.subheadline)
                 .foregroundColor(.secondary)
             Spacer()
@@ -181,7 +215,7 @@ struct ContentView: View {
 
     private var inputBar: some View {
         VStack(spacing: 0) {
-            if appState == .error, let msg = errorMessage {
+            if let msg = errorMessage {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.red)
@@ -190,7 +224,10 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.red)
                     Spacer()
-                    Button("Dismiss") { appState = .idle; errorMessage = nil }
+                    Button("Dismiss") {
+                        errorMessage = nil
+                        if appState == .error { appState = .idle }
+                    }
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -217,7 +254,7 @@ struct ContentView: View {
                 .scaledToFill()
                 .frame(width: 44, height: 44)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-            Text("Photo attached — add a question or just send")
+            Text("Type or speak a question about this photo")
                 .font(.caption)
                 .foregroundColor(.secondary)
             Spacer()
@@ -236,7 +273,9 @@ struct ContentView: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 10, height: 10)
-                Text("Listening... tap Submit when done")
+                Text(attachedImage == nil
+                     ? "Listening... tap Submit when done"
+                     : "Listening (with your photo)... tap Submit when done")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
@@ -266,43 +305,81 @@ struct ContentView: View {
 
     private var textInputBar: some View {
         HStack(spacing: 10) {
-            PhotosPicker(selection: $photosPickerItem, matching: .images) {
-                Image(systemName: "photo")
-                    .font(.system(size: 22))
-                    .foregroundColor(isBusy ? .gray : .blue)
-            }
-            .disabled(isBusy)
+            attachMenu
 
-            TextField("Type a message...", text: $textInput)
-                .textFieldStyle(.roundedBorder)
-                .submitLabel(.send)
-                .onSubmit { sendTextMessage() }
-                .disabled(isBusy)
+            PastableTextField(
+                placeholder: attachedImage == nil ? "Ask anything" : "Ask about this photo",
+                text: $textInput,
+                onSubmit: sendTextMessage,
+                onPasteImage: { attach($0) }
+            )
+            .frame(minHeight: 36)
 
-            if appState == .processing {
-                ProgressView()
-                    .frame(width: 44, height: 44)
-            } else if canSendText {
+            if canSendText {
                 Button(action: sendTextMessage) {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 44))
+                        .font(.system(size: 36))
                         .foregroundColor(.blue)
                 }
-            } else {
+            }
+            // With a photo attached and nothing typed, offer both: send asks
+            // "What's in this photo?", the mic asks a spoken question about it.
+            if textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: startRecording) {
                     Image(systemName: "mic.circle.fill")
-                        .font(.system(size: 44))
-                        .foregroundColor(isBusy ? .gray : .blue)
+                        .font(.system(size: 36))
+                        .foregroundColor(canRecord ? .blue : .gray)
                 }
-                .disabled(isBusy)
+                .disabled(!canRecord)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
 
+    private var attachMenu: some View {
+        Menu {
+            if CameraPicker.isAvailable {
+                Button { showCamera = true } label: {
+                    Label("Take Photo", systemImage: "camera")
+                }
+            }
+            Button { showPhotoLibrary = true } label: {
+                Label("Choose from Library", systemImage: "photo.on.rectangle")
+            }
+            Button(action: pastePhoto) {
+                Label("Paste Photo", systemImage: "doc.on.clipboard")
+            }
+        } label: {
+            Image(systemName: attachedImage == nil ? "camera.circle" : "camera.circle.fill")
+                .font(.system(size: 30))
+                .foregroundColor(.blue)
+        }
+    }
+
+    private func pastePhoto() {
+        // Check the types first: reading the image itself triggers the
+        // system "Allow Paste" prompt, which is pointless with no image.
+        guard UIPasteboard.general.hasImages else {
+            errorMessage = "No photo on the clipboard"
+            return
+        }
+        if let image = UIPasteboard.general.image {
+            attach(image)
+        }
+    }
+
+    /// Stores the photo already downscaled: a full camera frame is ~48 MB
+    /// decoded, and every chat bubble keeps its image.
+    private func attach(_ image: UIImage) {
+        attachedImage = downscaled(image)
+    }
+
+    /// Typing and sending stay available while an answer is on its way; the
+    /// new question is queued behind it.
     private var canSendText: Bool {
-        (!textInput.trimmingCharacters(in: .whitespaces).isEmpty || attachedImage != nil) && !isBusy
+        (!textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil)
+            && appState != .recording
     }
 
     // MARK: - Chat bubble
@@ -348,6 +425,34 @@ struct ContentView: View {
         }
         .padding(.horizontal, 16)
         .id(message.id)
+    }
+
+    /// A question waiting its turn: shown faded until it is actually sent.
+    private func queuedBubble(_ item: PendingSend) -> some View {
+        HStack {
+            Spacer(minLength: 60)
+            VStack(alignment: .trailing, spacing: 4) {
+                if let image = item.image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 120, maxHeight: 120)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                Text(item.text)
+                    .font(.body)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.blue))
+                    .foregroundColor(.white)
+                Text("Queued")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            .opacity(0.55)
+        }
+        .padding(.horizontal, 16)
+        .id(item.id)
     }
 
     // MARK: - Thinking indicator
@@ -407,6 +512,7 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func startRecording() {
+        errorMessage = nil
         recorder.startRecording()
         appState = .recording
     }
@@ -418,28 +524,62 @@ struct ContentView: View {
             return
         }
 
-        appState = .processing
+        // A photo attached before speaking goes with the spoken question.
+        let photo = attachedImage
+        var jpegData: Data?
+        if let photo {
+            guard let data = jpegForUpload(photo) else {
+                errorMessage = "Could not read photo"
+                appState = .error
+                return
+            }
+            jpegData = data
+            attachedImage = nil
+        }
+
+        appState = .idle
+        isRequestInFlight = true
         triggerStopHaptic.toggle()
 
-        network.uploadRecording(fileURL: fileURL, history: conversationHistory) { result in
+        let request = nextRequestID()
+        network.uploadRecording(fileURL: fileURL, imageData: jpegData, history: conversationHistory) { result in
+            guard request == requestID else { return }
             switch result {
             case .success(let response):
                 let q = response.questionText
                 let a = response.text
-                if !q.isEmpty {
-                    chatMessages.append(ChatMessage(role: "user", text: q))
+                if !q.isEmpty || photo != nil {
+                    chatMessages.append(ChatMessage(role: "user", text: q.isEmpty ? "(photo)" : q, image: photo))
                 }
                 if !a.isEmpty {
                     chatMessages.append(ChatMessage(role: "assistant", text: a, audioURL: response.audioURL))
-                    appendHistory(question: q, answer: a)
+                    appendHistory(question: photo == nil ? q : "[Photo] \(q)", answer: a)
                 }
-                appState = .playing
                 playingMessageID = chatMessages.last?.id
+                appState = .playing
                 player.play(url: response.audioURL)
+                finishRequest()
             case .failure(let error):
+                // Keep the photo so the user can just try again.
+                if let photo, attachedImage == nil { attachedImage = photo }
                 errorMessage = error.localizedDescription
-                appState = .error
+                finishRequest()
             }
+        }
+    }
+
+    private func nextRequestID() -> Int {
+        requestID += 1
+        return requestID
+    }
+
+    /// Starts the next queued question, if any. Leaves `appState` (audio)
+    /// alone, and leaves any error from the request that just ended on screen.
+    private func finishRequest() {
+        if !pendingSends.isEmpty {
+            send(pendingSends.removeFirst())
+        } else {
+            isRequestInFlight = false
         }
     }
 
@@ -455,57 +595,58 @@ struct ContentView: View {
     }
 
     private func sendTextMessage() {
-        let text = textInput.trimmingCharacters(in: .whitespaces)
-
-        if let image = attachedImage {
-            sendPhotoMessage(image: image, text: text)
-            return
-        }
-        guard !text.isEmpty else { return }
-
-        textInput = ""
-        chatMessages.append(ChatMessage(role: "user", text: text))
-        appState = .processing
-
-        network.sendText(text: text, history: conversationHistory) { result in
-            switch result {
-            case .success(let response):
-                chatMessages.append(ChatMessage(role: "assistant", text: response))
-                appendHistory(question: text, answer: response)
-                appState = .idle
-            case .failure(let error):
-                errorMessage = error.localizedDescription
-                appState = .error
-            }
-        }
-    }
-
-    private func sendPhotoMessage(image: UIImage, text: String) {
-        let question = text.isEmpty ? "What's in this photo?" : text
-        guard let jpegData = downscaled(image).jpegData(compressionQuality: 0.7) else {
-            errorMessage = "Could not read photo"
-            appState = .error
-            return
-        }
+        let text = textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let image = attachedImage
+        guard !text.isEmpty || image != nil, appState != .recording else { return }
 
         textInput = ""
         attachedImage = nil
-        chatMessages.append(ChatMessage(role: "user", text: question, image: image))
-        appState = .processing
+        errorMessage = nil
+        let item = PendingSend(text: image != nil && text.isEmpty ? "What's in this photo?" : text, image: image)
 
-        network.sendImage(imageData: jpegData, text: question, history: conversationHistory) { result in
+        if isRequestInFlight {
+            pendingSends.append(item)
+        } else {
+            send(item)
+        }
+    }
+
+    private func send(_ item: PendingSend) {
+        chatMessages.append(ChatMessage(role: "user", text: item.text, image: item.image))
+        isRequestInFlight = true
+        let request = nextRequestID()
+
+        let handle: (Result<String, Error>) -> Void = { result in
+            guard request == requestID else { return }
             switch result {
             case .success(let response):
                 chatMessages.append(ChatMessage(role: "assistant", text: response))
                 // The photo itself isn't resent with later turns; the answer
                 // text carries the context forward.
-                appendHistory(question: "[Photo] \(question)", answer: response)
-                appState = .idle
+                appendHistory(question: item.image == nil ? item.text : "[Photo] \(item.text)", answer: response)
             case .failure(let error):
                 errorMessage = error.localizedDescription
-                appState = .error
             }
+            finishRequest()
         }
+
+        if let image = item.image {
+            guard let jpegData = jpegForUpload(image) else {
+                handle(.failure(PhotoError.unreadable)); return
+            }
+            network.sendImage(imageData: jpegData, text: item.text, history: conversationHistory, completion: handle)
+        } else {
+            network.sendText(text: item.text, history: conversationHistory, completion: handle)
+        }
+    }
+
+    private enum PhotoError: LocalizedError {
+        case unreadable
+        var errorDescription: String? { "Could not read photo" }
+    }
+
+    private func jpegForUpload(_ image: UIImage) -> Data? {
+        downscaled(image).jpegData(compressionQuality: 0.7)
     }
 
     /// Cap the longest side so uploads stay small; Gemini doesn't benefit from
@@ -515,12 +656,19 @@ struct ContentView: View {
         guard largest > maxDimension else { return image }
         let scale = maxDimension / largest
         let newSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        return UIGraphicsImageRenderer(size: newSize).image { _ in
+        // Without scale = 1 the renderer uses the screen scale (3x), turning a
+        // 1536-point target into a 4608-pixel upload.
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: newSize))
         }
     }
 
     private func playAudio(url: URL, messageID: UUID) {
+        // Switching the audio session to playback mid-recording would hide
+        // the recording bar while the mic keeps running.
+        guard appState != .recording else { return }
         if playingMessageID == messageID {
             player.stop()
             playingMessageID = nil
@@ -540,6 +688,9 @@ struct ContentView: View {
     }
 
     private func newConversation() {
+        requestID += 1  // drop replies still in flight
+        pendingSends = []
+        isRequestInFlight = false
         player.stop()
         _ = recorder.stopRecording()
         chatMessages = []
@@ -553,7 +704,9 @@ struct ContentView: View {
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            if appState == .processing {
+            if let queued = pendingSends.last {
+                withAnimation { proxy.scrollTo(queued.id, anchor: .bottom) }
+            } else if isRequestInFlight {
                 withAnimation { proxy.scrollTo("loading", anchor: .bottom) }
             } else if let last = chatMessages.last {
                 withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }

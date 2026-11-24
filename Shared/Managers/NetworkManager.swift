@@ -12,8 +12,12 @@ final class NetworkManager: NSObject, ObservableObject {
 
     private let urlSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 90
+        // The server sends nothing until the whole answer is ready: Gemini
+        // (with search, thinking and up to 3 attempts on a 503) plus TTS for
+        // voice. 30s cut off slow-but-healthy answers, and the timeout was then
+        // retried as "transient", doubling the server's work.
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 120
         config.httpAdditionalHeaders = ["ngrok-skip-browser-warning": "true"]
         // A watch (and a phone in a pocket) drops off Wi-Fi constantly: wrist
         // down, Wi-Fi/cellular handoff, Bluetooth-proxied networking. Waiting a
@@ -75,7 +79,19 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private let systemPrompt = "You are a helpful voice assistant. Be concise. Reply in 1-2 short sentences. Never use markdown or special formatting."
+    // Mirrors the server's VOICE_SYSTEM_PROMPT / TEXT_SYSTEM_PROMPT so BYOK
+    // answers are as long as trusted-mode ones.
+    private static let voicePrompt = "You are a helpful voice assistant on an Apple Watch and iPhone. Your reply is read aloud, so answer in 2-4 natural spoken sentences: enough to actually answer the question, never padded. Never use markdown, lists, or special formatting."
+    private static let textPrompt = "You are a helpful assistant in a chat app on an iPhone and Apple Watch. Lead with the direct answer, then give the useful detail: usually one to three short paragraphs, longer only when the question genuinely needs it (step-by-step instructions, comparisons). Use plain text only: no markdown symbols such as ** or #. For a list, put each item on its own line starting with \"- \"."
+
+    // Same model and thinking cap as the server (GEMINI_MODEL /
+    // GEMINI_THINKING_BUDGET): uncapped, Hydrogen thinks for up to ~27s.
+    private static let geminiModel = "gemini-4-hydrogen"
+    private static let geminiGenerationConfig: [String: Any] = ["thinkingConfig": ["thinkingBudget": 512]]
+
+    private static func systemPrompt(voice: Bool) -> String {
+        voice ? voicePrompt : textPrompt
+    }
 
     // MARK: - Request execution
 
@@ -345,7 +361,9 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Public API
 
-    func uploadRecording(fileURL: URL, history: [(question: String, answer: String)] = [], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    /// Voice question, optionally about a photo (JPEG data, already
+    /// downscaled by the caller).
+    func uploadRecording(fileURL: URL, imageData: Data? = nil, history: [(question: String, answer: String)] = [], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         let key = apiKey
         guard !key.isEmpty else {
             completion(.failure(NetworkError.noAPIKey)); return
@@ -353,9 +371,13 @@ final class NetworkManager: NSObject, ObservableObject {
 
         resolveMode(key: key, onFailure: { completion(.failure($0)) }) {
             if self.isTrustedKey {
-                self.fullPipeline(fileURL: fileURL, history: history, completion: completion)
+                self.fullPipeline(fileURL: fileURL, imageData: imageData, history: history, completion: completion)
+            } else if imageData != nil && self.aiProvider != "gemini" {
+                DispatchQueue.main.async {
+                    completion(.failure(NetworkError.llmError(detail: "Photo questions need the Gemini provider (see Settings)")))
+                }
             } else {
-                self.splitPipeline(fileURL: fileURL, apiKey: key, history: history, completion: completion)
+                self.splitPipeline(fileURL: fileURL, imageData: imageData, apiKey: key, history: history, completion: completion)
             }
         }
     }
@@ -370,7 +392,7 @@ final class NetworkManager: NSObject, ObservableObject {
             if self.isTrustedKey {
                 self.textPipeline(text: text, history: history, completion: completion)
             } else {
-                self.callLLM(text: text, provider: self.aiProvider, apiKey: key, history: history, completion: completion)
+                self.callLLM(text: text, provider: self.aiProvider, apiKey: key, history: history, voice: false, completion: completion)
             }
         }
     }
@@ -388,7 +410,9 @@ final class NetworkManager: NSObject, ObservableObject {
             if self.isTrustedKey {
                 self.imagePipeline(imageData: imageData, text: text, history: history, completion: completion)
             } else if self.aiProvider == "gemini" {
-                self.callGeminiImage(imageData: imageData, text: text, apiKey: key, history: history, completion: completion)
+                self.withContentRetry({ cb in
+                    self.callGeminiImage(imageData: imageData, text: text, apiKey: key, history: history, voice: false, completion: cb)
+                }, completion: completion)
             } else {
                 DispatchQueue.main.async {
                     completion(.failure(NetworkError.llmError(detail: "Photo questions need the Gemini provider (see Settings)")))
@@ -495,7 +519,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Path 1: Full pipeline (trusted)
 
-    private func fullPipeline(fileURL: URL, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    private func fullPipeline(fileURL: URL, imageData: Data?, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         guard let endpoint = URL(string: "\(serverURL)/v1/chat") else {
             completion(.failure(NetworkError.invalidURL))
             return
@@ -527,6 +551,9 @@ final class NetworkManager: NSObject, ObservableObject {
         }
 
         body.appendFormFile(boundary: boundary, name: "file", filename: fileURL.lastPathComponent, contentType: "audio/mp4", data: fileData)
+        if let imageData {
+            body.appendFormFile(boundary: boundary, name: "image", filename: "photo.jpg", contentType: "image/jpeg", data: imageData)
+        }
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
 
         perform(request, body: body) { result in
@@ -558,7 +585,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Path 2: Split pipeline (BYOK)
 
-    private func splitPipeline(fileURL: URL, apiKey: String, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    private func splitPipeline(fileURL: URL, imageData: Data?, apiKey: String, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         callSTT(fileURL: fileURL) { [weak self] result in
             guard let self = self else { return }
             switch result {
@@ -568,7 +595,16 @@ final class NetworkManager: NSObject, ObservableObject {
                 if questionText.trimmingCharacters(in: .whitespaces).isEmpty {
                     completion(.failure(NetworkError.emptyTranscription)); return
                 }
-                self.callLLM(text: questionText, provider: self.aiProvider, apiKey: apiKey, history: history) { llmResult in
+                let answer: (@escaping (Result<String, Error>) -> Void) -> Void = { cb in
+                    if let imageData {
+                        self.withContentRetry({ retryCB in
+                            self.callGeminiImage(imageData: imageData, text: questionText, apiKey: apiKey, history: history, voice: true, completion: retryCB)
+                        }, completion: cb)
+                    } else {
+                        self.callLLM(text: questionText, provider: self.aiProvider, apiKey: apiKey, history: history, voice: true, completion: cb)
+                    }
+                }
+                answer { llmResult in
                     switch llmResult {
                     case .failure(let error):
                         completion(.failure(error))
@@ -660,16 +696,20 @@ final class NetworkManager: NSObject, ObservableObject {
     // One outer retry: `perform` already retries transient connection failures,
     // so this layer only covers content-level failures (a blocked or malformed
     // provider response) that a fresh request can still fix.
-    private func callLLM(text: String, provider: String, apiKey: String, history: [(question: String, answer: String)] = [], retries: Int = 1, completion: @escaping (Result<String, Error>) -> Void) {
-        let singleCall: (@escaping (Result<String, Error>) -> Void) -> Void = { cb in
+    private func callLLM(text: String, provider: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+        withContentRetry({ cb in
             switch provider {
-            case "openai":  self.callOpenAI(text: text, apiKey: apiKey, history: history, completion: cb)
-            case "anthropic": self.callAnthropic(text: text, apiKey: apiKey, history: history, completion: cb)
-            default:        self.callGemini(text: text, apiKey: apiKey, history: history, completion: cb)
+            case "openai":  self.callOpenAI(text: text, apiKey: apiKey, history: history, voice: voice, completion: cb)
+            case "anthropic": self.callAnthropic(text: text, apiKey: apiKey, history: history, voice: voice, completion: cb)
+            default:        self.callGemini(text: text, apiKey: apiKey, history: history, voice: voice, completion: cb)
             }
-        }
+        }, completion: completion)
+    }
 
-        singleCall { result in
+    private func withContentRetry(retries: Int = 1,
+                                  _ call: @escaping (@escaping (Result<String, Error>) -> Void) -> Void,
+                                  completion: @escaping (Result<String, Error>) -> Void) {
+        call { result in
             switch result {
             case .success:
                 completion(result)
@@ -679,7 +719,7 @@ final class NetworkManager: NSObject, ObservableObject {
                 if retries > 0, !NetworkManager.isConnectionFailure(error) {
                     print("[LLM] Retry (\(retries) left) after error: \(error.localizedDescription)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                        self.callLLM(text: text, provider: provider, apiKey: apiKey, history: history, retries: retries - 1, completion: completion)
+                        self.withContentRetry(retries: retries - 1, call, completion: completion)
                     }
                 } else {
                     completion(.failure(error))
@@ -688,8 +728,8 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callGemini(text: String, apiKey: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent") else {
+    private func callGemini(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(NetworkManager.geminiModel):generateContent") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
@@ -708,8 +748,9 @@ final class NetworkManager: NSObject, ObservableObject {
         contents.append(["role": "user", "parts": [["text": text]]])
 
         let body: [String: Any] = [
-            "system_instruction": ["parts": [["text": systemPrompt]]],
-            "contents": contents
+            "system_instruction": ["parts": [["text": NetworkManager.systemPrompt(voice: voice)]]],
+            "contents": contents,
+            "generationConfig": NetworkManager.geminiGenerationConfig
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -719,11 +760,7 @@ final class NetworkManager: NSObject, ObservableObject {
                 case .failure(let error):
                     completion(.failure(NetworkManager.networkFailure(error)))
                 case .success(let http):
-                    guard let json = try? JSONSerialization.jsonObject(with: http.data) as? [String: Any],
-                          let candidates = json["candidates"] as? [[String: Any]],
-                          let content = candidates.first?["content"] as? [String: Any],
-                          let parts = content["parts"] as? [[String: Any]],
-                          let responseText = parts.first?["text"] as? String else {
+                    guard let responseText = NetworkManager.geminiText(http.data) else {
                         completion(.failure(NetworkError.llmError(detail: NetworkManager.providerErrorDetail(http)))); return
                     }
                     completion(.success(responseText.trimmingCharacters(in: .whitespacesAndNewlines)))
@@ -732,8 +769,22 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callGeminiImage(imageData: Data, text: String, apiKey: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent") else {
+    /// Joins every non-thought text part: longer answers can arrive split
+    /// across parts, and reading only the first one truncated them.
+    private static func geminiText(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else { return nil }
+        let texts = parts.compactMap { part -> String? in
+            if part["thought"] as? Bool == true { return nil }
+            return part["text"] as? String
+        }
+        return texts.isEmpty ? nil : texts.joined()
+    }
+
+    private func callGeminiImage(imageData: Data, text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(NetworkManager.geminiModel):generateContent") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
@@ -753,8 +804,9 @@ final class NetworkManager: NSObject, ObservableObject {
         ]])
 
         let body: [String: Any] = [
-            "system_instruction": ["parts": [["text": systemPrompt]]],
-            "contents": contents
+            "system_instruction": ["parts": [["text": NetworkManager.systemPrompt(voice: voice)]]],
+            "contents": contents,
+            "generationConfig": NetworkManager.geminiGenerationConfig
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -764,11 +816,7 @@ final class NetworkManager: NSObject, ObservableObject {
                 case .failure(let error):
                     completion(.failure(NetworkManager.networkFailure(error)))
                 case .success(let http):
-                    guard let json = try? JSONSerialization.jsonObject(with: http.data) as? [String: Any],
-                          let candidates = json["candidates"] as? [[String: Any]],
-                          let content = candidates.first?["content"] as? [String: Any],
-                          let parts = content["parts"] as? [[String: Any]],
-                          let responseText = parts.first?["text"] as? String else {
+                    guard let responseText = NetworkManager.geminiText(http.data) else {
                         completion(.failure(NetworkError.llmError(detail: NetworkManager.providerErrorDetail(http)))); return
                     }
                     completion(.success(responseText.trimmingCharacters(in: .whitespacesAndNewlines)))
@@ -777,7 +825,7 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callOpenAI(text: String, apiKey: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
+    private func callOpenAI(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         guard let url = URL(string: "https://api.openai.com/v1/chat/completions") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -787,7 +835,7 @@ final class NetworkManager: NSObject, ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        var messages: [[String: String]] = [["role": "system", "content": NetworkManager.systemPrompt(voice: voice)]]
         for turn in history {
             messages.append(["role": "user", "content": turn.question])
             messages.append(["role": "assistant", "content": turn.answer])
@@ -818,7 +866,7 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callAnthropic(text: String, apiKey: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
+    private func callAnthropic(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -838,8 +886,9 @@ final class NetworkManager: NSObject, ObservableObject {
 
         let body: [String: Any] = [
             "model": "claude-haiku-4-5-20251001",
-            "max_tokens": 256,
-            "system": systemPrompt,
+            // 256 tokens truncated anything beyond a couple of sentences.
+            "max_tokens": voice ? 400 : 1500,
+            "system": NetworkManager.systemPrompt(voice: voice),
             "messages": messages
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)

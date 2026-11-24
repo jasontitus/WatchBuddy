@@ -1,0 +1,80 @@
+import SwiftUI
+import UIKit
+
+/// The message field. A plain SwiftUI `TextField` can't accept images, so this
+/// wraps a `UITextField` whose Paste menu item also appears when the clipboard
+/// holds a photo or screenshot, and hands that image to `onPasteImage`.
+struct PastableTextField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    var onSubmit: () -> Void
+    var onPasteImage: (UIImage) -> Void
+
+    func makeUIView(context: Context) -> ImagePastingTextField {
+        let field = ImagePastingTextField()
+        field.placeholder = placeholder
+        field.borderStyle = .roundedRect
+        field.returnKeyType = .send
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        // Fill the row instead of sizing to the placeholder.
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateUIView(_ field: ImagePastingTextField, context: Context) {
+        context.coordinator.parent = self
+        if field.text != text { field.text = text }
+        if field.placeholder != placeholder { field.placeholder = placeholder }
+        field.onPasteImage = onPasteImage
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: PastableTextField
+
+        init(_ parent: PastableTextField) { self.parent = parent }
+
+        @objc func textChanged(_ field: UITextField) {
+            parent.text = field.text ?? ""
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.onSubmit()
+            // Keep the keyboard up so the next question can be typed while
+            // this one is being answered.
+            return false
+        }
+    }
+}
+
+final class ImagePastingTextField: UITextField {
+    var onPasteImage: ((UIImage) -> Void)?
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        // `hasImages` only inspects types, so it doesn't trigger the
+        // "Allow Paste" prompt.
+        if action == #selector(paste(_:)), UIPasteboard.general.hasImages {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pasteboard = UIPasteboard.general
+        guard pasteboard.hasImages, let image = pasteboard.image else {
+            super.paste(sender)
+            return
+        }
+        onPasteImage?(image)
+        // Text copied alongside the image (Notes, Messages) is pasted too, but
+        // not the source URL Safari attaches to a copied image.
+        if pasteboard.hasStrings && !pasteboard.hasURLs {
+            super.paste(sender)
+        }
+    }
+}

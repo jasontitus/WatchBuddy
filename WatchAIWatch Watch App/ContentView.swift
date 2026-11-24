@@ -25,6 +25,9 @@ struct ContentView: View {
     @State private var questionText: String?
     @State private var conversationHistory: [(question: String, answer: String)] = []
     @State private var errorMessage: String?
+    /// Bumped on every send and on cancel, so a reply to a request the user
+    /// has since cancelled is dropped instead of taking over the screen.
+    @State private var requestID = 0
     @Environment(\.scenePhase) private var scenePhase
 
     private var isConfigured: Bool {
@@ -42,6 +45,7 @@ struct ContentView: View {
                 case .idle:
                     Spacer()
                     recordButton
+                    typeButton("Type")
                     Spacer()
 
                 case .recording:
@@ -165,14 +169,17 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Button(action: replayResponse) {
-                        Image(systemName: "play.fill")
-                            .font(.title3)
-                            .foregroundColor(.white)
-                            .frame(width: 44, height: 44)
-                            .background(Circle().fill(Color.green))
+                    // Typed prompts get a text-only answer, so nothing to replay
+                    if responseURL != nil {
+                        Button(action: replayResponse) {
+                            Image(systemName: "play.fill")
+                                .font(.title3)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Circle().fill(Color.green))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     Button(action: continueConversation) {
                         Image(systemName: "text.bubble.fill")
@@ -192,6 +199,8 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                typeButton("Type reply")
             }
             .padding(.horizontal)
         }
@@ -232,6 +241,22 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
+    /// Opens the system text input (keyboard, Scribble or dictation) and sends
+    /// whatever comes back as a prompt.
+    private func typeButton(_ title: String) -> some View {
+        TextFieldLink(prompt: Text("Ask anything")) {
+            Label(title, systemImage: "keyboard")
+                .font(.footnote)
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 36)
+                .background(Capsule().fill(Color.gray.opacity(0.3)))
+        } onSubmit: { text in
+            sendTypedPrompt(text)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var stopButton: some View {
         Button(action: stopRecording) {
             Image(systemName: "stop.fill")
@@ -245,6 +270,7 @@ struct ContentView: View {
 
     private var cancelButton: some View {
         Button("Cancel") {
+            requestID += 1
             player.stop()
             _ = recorder.stopRecording()
             session.endSession()
@@ -295,7 +321,10 @@ struct ContentView: View {
         appState = .processing
         WKInterfaceDevice.current().play(.click)
 
+        let request = requestID + 1
+        requestID = request
         network.uploadRecording(fileURL: fileURL, history: conversationHistory) { result in
+            guard request == requestID else { return }
             switch result {
             case .success(let response):
                 responseURL = response.audioURL
@@ -311,6 +340,40 @@ struct ContentView: View {
         }
     }
 
+    private func sendTypedPrompt(_ input: String) {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        // The answer on screen stays put until the new one arrives, so Cancel
+        // and a failed request both fall back to it.
+        let history = historyWithCurrentTurn
+        session.startSession()
+        appState = .processing
+
+        let request = requestID + 1
+        requestID = request
+        network.sendText(text: text, history: history) { result in
+            guard request == requestID else { return }
+            switch result {
+            case .success(let response) where response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                errorMessage = "No answer came back. Try again."
+                appState = .error
+            case .success(let response):
+                conversationHistory = history
+                responseURL = nil
+                responseText = response
+                questionText = text
+                appState = .done
+                // No audio to announce the answer, so tap the wrist instead
+                WKInterfaceDevice.current().play(.success)
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+                appState = .error
+            }
+            session.endSession()
+        }
+    }
+
     private func replayResponse() {
         guard let url = responseURL else { return }
         session.startSession()
@@ -322,13 +385,21 @@ struct ContentView: View {
     /// token cost, and request size; the server enforces its own cap too.
     private let maxHistoryTurns = 10
 
-    private func continueConversation() {
+    /// Stored history plus the exchange currently on screen, which only joins
+    /// the history once the user follows up on it.
+    private var historyWithCurrentTurn: [(question: String, answer: String)] {
+        var history = conversationHistory
         if let q = questionText, let a = responseText {
-            conversationHistory.append((question: q, answer: a))
-            if conversationHistory.count > maxHistoryTurns {
-                conversationHistory.removeFirst(conversationHistory.count - maxHistoryTurns)
+            history.append((question: q, answer: a))
+            if history.count > maxHistoryTurns {
+                history.removeFirst(history.count - maxHistoryTurns)
             }
         }
+        return history
+    }
+
+    private func continueConversation() {
+        conversationHistory = historyWithCurrentTurn
         player.stop()
         responseURL = nil
         responseText = nil

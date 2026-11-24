@@ -41,7 +41,7 @@ WatchAI/                          # iOS companion app (full voice + text chat UI
 
 WatchAIWatch Watch App/           # Standalone watchOS app
   WatchAIWatchApp.swift           # App entry point
-  ContentView.swift               # Main UI — mic, stop, play buttons
+  ContentView.swift               # Main UI — mic, typed prompts, stop, play buttons
   SettingsView.swift / ConsentView.swift
   Managers/
     SessionManager.swift          # WKExtendedRuntimeSession for background audio (watch-only)
