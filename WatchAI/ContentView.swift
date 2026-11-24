@@ -24,6 +24,10 @@ struct ChatMessage: Identifiable {
     let text: String
     var audioURL: URL? = nil
     var image: UIImage? = nil
+    /// When the question was asked, or when the answer arrived.
+    var date = Date()
+    /// Answers only: seconds from sending the question to the answer arriving.
+    var responseTime: TimeInterval? = nil
 }
 
 struct ContentView: View {
@@ -52,6 +56,8 @@ struct ContentView: View {
     /// conversation the user has since cleared is dropped.
     @State private var requestID = 0
     @State private var isRequestInFlight = false
+    /// When the request now in flight was sent, for the live "Thinking" timer.
+    @State private var requestStartedAt = Date()
     @Environment(\.scenePhase) private var scenePhase
 
     private var isConfigured: Bool {
@@ -89,7 +95,11 @@ struct ContentView: View {
                         emptyStateView
                     } else {
                         LazyVStack(spacing: 12) {
-                            ForEach(chatMessages) { message in
+                            ForEach(Array(chatMessages.enumerated()), id: \.element.id) { index, message in
+                                if ChatTime.needsHeader(at: message.date,
+                                                        previous: index > 0 ? chatMessages[index - 1].date : nil) {
+                                    timeHeader(message.date)
+                                }
                                 chatBubble(message)
                             }
                             if isRequestInFlight {
@@ -135,7 +145,14 @@ struct ContentView: View {
             }
         }
         .sensoryFeedback(.impact(weight: .medium), trigger: triggerStopHaptic)
-        .onAppear { network.fetchAccessKeyHash() }
+        .onAppear {
+            network.fetchAccessKeyHash()
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-seedSampleChat"), chatMessages.isEmpty {
+                chatMessages = ChatMessage.samples
+            }
+            #endif
+        }
         .onChange(of: serverURL) { _, _ in
             network.fetchAccessKeyHash()
         }
@@ -313,7 +330,6 @@ struct ContentView: View {
                 onSubmit: sendTextMessage,
                 onPasteImage: { attach($0) }
             )
-            .frame(minHeight: 36)
 
             if canSendText {
                 Button(action: sendTextMessage) {
@@ -407,17 +423,8 @@ struct ContentView: View {
                     )
                     .foregroundColor(message.role == "user" ? .white : .primary)
 
-                if message.role == "assistant",
-                   let audioURL = message.audioURL,
-                   message.id == latestAudioMessageID {
-                    Button(action: { playAudio(url: audioURL, messageID: message.id) }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: playingMessageID == message.id ? "stop.fill" : "play.fill")
-                            Text(playingMessageID == message.id ? "Stop" : "Play")
-                        }
-                        .font(.caption)
-                        .foregroundColor(.green)
-                    }
+                if message.role == "assistant" {
+                    answerFooter(message)
                 }
             }
 
@@ -425,6 +432,45 @@ struct ContentView: View {
         }
         .padding(.horizontal, 16)
         .id(message.id)
+    }
+
+    /// Play (latest spoken answer only), then the answer's time and how long
+    /// it took, in the quiet style chat apps use for message metadata.
+    private func answerFooter(_ message: ChatMessage) -> some View {
+        HStack(spacing: 10) {
+            if let audioURL = message.audioURL, message.id == latestAudioMessageID {
+                Button(action: { playAudio(url: audioURL, messageID: message.id) }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: playingMessageID == message.id ? "stop.fill" : "play.fill")
+                        Text(playingMessageID == message.id ? "Stop" : "Play")
+                    }
+                    .font(.caption)
+                    .foregroundColor(.green)
+                }
+            }
+            Text(footerText(message))
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(ChatTime.accessibilityFooter(date: message.date,
+                                                                 responseTime: message.responseTime))
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func footerText(_ message: ChatMessage) -> String {
+        let clock = ChatTime.time(message.date)
+        guard let seconds = message.responseTime else { return clock }
+        return "\(clock) · \(ChatTime.duration(seconds))"
+    }
+
+    /// Centered header starting each burst of conversation ("Today 8:32 AM").
+    private func timeHeader(_ date: Date) -> some View {
+        Text(ChatTime.header(for: date))
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 4)
     }
 
     /// A question waiting its turn: shown faded until it is actually sent.
@@ -462,9 +508,14 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 ProgressView()
                     .scaleEffect(0.8)
-                Text("Thinking...")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                // Counts up live so a slow answer reads as working, not stuck.
+                TimelineView(.periodic(from: requestStartedAt, by: 1)) { context in
+                    let elapsed = Int(context.date.timeIntervalSince(requestStartedAt))
+                    Text(elapsed < 1 ? "Thinking..." : "Thinking... \(elapsed)s")
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -539,6 +590,8 @@ struct ContentView: View {
 
         appState = .idle
         isRequestInFlight = true
+        let askedAt = Date()
+        requestStartedAt = askedAt
         triggerStopHaptic.toggle()
 
         let request = nextRequestID()
@@ -549,10 +602,12 @@ struct ContentView: View {
                 let q = response.questionText
                 let a = response.text
                 if !q.isEmpty || photo != nil {
-                    chatMessages.append(ChatMessage(role: "user", text: q.isEmpty ? "(photo)" : q, image: photo))
+                    chatMessages.append(ChatMessage(role: "user", text: q.isEmpty ? "(photo)" : q, image: photo,
+                                                    date: askedAt))
                 }
                 if !a.isEmpty {
-                    chatMessages.append(ChatMessage(role: "assistant", text: a, audioURL: response.audioURL))
+                    chatMessages.append(ChatMessage(role: "assistant", text: a, audioURL: response.audioURL,
+                                                    responseTime: Date().timeIntervalSince(askedAt)))
                     appendHistory(question: photo == nil ? q : "[Photo] \(q)", answer: a)
                 }
                 playingMessageID = chatMessages.last?.id
@@ -612,15 +667,18 @@ struct ContentView: View {
     }
 
     private func send(_ item: PendingSend) {
-        chatMessages.append(ChatMessage(role: "user", text: item.text, image: item.image))
+        let askedAt = Date()
+        chatMessages.append(ChatMessage(role: "user", text: item.text, image: item.image, date: askedAt))
         isRequestInFlight = true
+        requestStartedAt = askedAt
         let request = nextRequestID()
 
         let handle: (Result<String, Error>) -> Void = { result in
             guard request == requestID else { return }
             switch result {
             case .success(let response):
-                chatMessages.append(ChatMessage(role: "assistant", text: response))
+                chatMessages.append(ChatMessage(role: "assistant", text: response,
+                                                responseTime: Date().timeIntervalSince(askedAt)))
                 // The photo itself isn't resent with later turns; the answer
                 // text carries the context forward.
                 appendHistory(question: item.image == nil ? item.text : "[Photo] \(item.text)", answer: response)
@@ -714,6 +772,28 @@ struct ContentView: View {
         }
     }
 }
+
+#if DEBUG
+extension ChatMessage {
+    /// Launch with `-seedSampleChat` to see a populated conversation without a server.
+    static var samples: [ChatMessage] {
+        let now = Date()
+        func ago(_ minutes: Double) -> Date { now.addingTimeInterval(-minutes * 60) }
+        return [
+            ChatMessage(role: "user", text: "What's the tallest mountain in Africa?", date: ago(26 * 60)),
+            ChatMessage(role: "assistant", text: "Mount Kilimanjaro in Tanzania, at 5,895 meters.",
+                        date: ago(26 * 60 - 0.05), responseTime: 2.8),
+            ChatMessage(role: "user", text: "Why do onions make you cry?", date: ago(40)),
+            ChatMessage(role: "assistant",
+                        text: "Cutting an onion breaks its cells and releases an enzyme that turns its sulfur compounds into a gas. That gas reaches your eyes and forms a mild acid, so your tear glands flush it out.",
+                        date: ago(39.9), responseTime: 3.4),
+            ChatMessage(role: "user", text: "Does chilling them first help?", date: ago(38)),
+            ChatMessage(role: "assistant", text: "Yes. Cold slows the enzyme, so less gas is released while you cut.",
+                        date: ago(37.8), responseTime: 12.6),
+        ]
+    }
+}
+#endif
 
 #Preview {
     ContentView()

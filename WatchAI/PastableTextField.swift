@@ -19,10 +19,21 @@ struct PastableTextField: UIViewRepresentable {
         field.adjustsFontForContentSizeCategory = true
         field.delegate = context.coordinator
         field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
-        // Fill the row instead of sizing to the placeholder.
+        // Fill the row instead of sizing to the placeholder, but never grow
+        // taller than one line (UITextField's default vertical hugging is
+        // low, so SwiftUI would otherwise stretch it into any free space).
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        field.setContentCompressionResistancePriority(.required, for: .vertical)
         return field
+    }
+
+    /// Take the width offered, but only the field's own one-line height.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView field: ImagePastingTextField, context: Context) -> CGSize? {
+        let width = proposal.width ?? field.intrinsicContentSize.width
+        let height = max(36, field.intrinsicContentSize.height)
+        return CGSize(width: width, height: height)
     }
 
     func updateUIView(_ field: ImagePastingTextField, context: Context) {
