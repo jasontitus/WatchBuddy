@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 import threading
+from dataclasses import dataclass
 import subprocess
 import time
 from urllib.parse import quote
@@ -83,6 +84,45 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
 # Hydrogen over-thinks with dynamic thinking (-1): 2,500 thought tokens and 27s
 # on the onion question. 512 keeps voice replies fast; -1 restores dynamic.
 GEMINI_THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "512"))
+
+# Model and thinking effort the iPhone app can pick (its pulldown). Requests
+# without them (the watch, older builds) get GEMINI_MODEL at
+# GEMINI_THINKING_BUDGET. Measured 2026-11-25 with search grounding, all
+# answers correct (one-line fact / clock-hands puzzle / magic-square puzzle):
+#   hydrogen  low 1.7 / 3.9 / 4.2s     high  8.2s on the magic square
+#   neon      medium 3.5 / 8.8 / 9.2s  high 12.1s
+#   carbon    low 5.7 / 5.2s   medium 9.3 / 11.5 / 17.6s   high 11.2s fact, 36.9s magic square
+# Uncapped thinking (-1) is not offered: Carbon spent 36-95s on the one-line fact.
+# Keep in sync with AIModel / AIEffort in Shared/AIChoice.swift (tested).
+ALLOWED_MODELS = ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
+EFFORT_THINKING_BUDGET = {"low": 512, "medium": 4096, "high": 16384}
+# A slower answer needs a longer per-attempt timeout; the apps wait longer to
+# match (AIEffort.requestTimeout).
+EFFORT_ATTEMPT_TIMEOUT_SECONDS = {"low": LLM_ATTEMPT_TIMEOUT_SECONDS, "medium": 60, "high": 120}
+
+
+@dataclass(frozen=True)
+class LLMChoice:
+    model: str
+    thinking_budget: int
+    attempt_timeout: int
+
+
+def resolve_llm_choice(model: str = "", effort: str = "") -> LLMChoice:
+    """Model and effort for a request; blank means the server default.
+    Raises ValueError for anything not on the allowlist, so a client can't run
+    up the bill on an arbitrary (or unbounded-thinking) configuration."""
+    model = (model or "").strip()
+    effort = (effort or "").strip().lower()
+    if model and model not in ALLOWED_MODELS:
+        raise ValueError(f"Unknown model {model!r}")
+    if effort and effort not in EFFORT_THINKING_BUDGET:
+        raise ValueError(f"Unknown effort {effort!r}")
+    if not effort:
+        return LLMChoice(model or GEMINI_MODEL, GEMINI_THINKING_BUDGET, LLM_ATTEMPT_TIMEOUT_SECONDS)
+    return LLMChoice(model or GEMINI_MODEL, EFFORT_THINKING_BUDGET[effort],
+                     EFFORT_ATTEMPT_TIMEOUT_SECONDS[effort])
+
 # Voice replies are read aloud by TTS, so they stay short enough to listen to
 # (TTS time also grows with length). Text replies are read on screen and can
 # carry real detail.
@@ -100,10 +140,12 @@ TEXT_SYSTEM_PROMPT = (
 )
 
 
-def gemini_config(voice: bool):
+def gemini_config(voice: bool, choice: LLMChoice):
     return types.GenerateContentConfig(
         system_instruction=VOICE_SYSTEM_PROMPT if voice else TEXT_SYSTEM_PROMPT,
-        thinking_config=types.ThinkingConfig(thinking_budget=GEMINI_THINKING_BUDGET),
+        thinking_config=types.ThinkingConfig(thinking_budget=choice.thinking_budget),
+        # Per-request override of the client-wide timeout (milliseconds).
+        http_options=types.HttpOptions(timeout=choice.attempt_timeout * 1000),
         # Search grounding: the model searches only when the question needs live
         # info (weather, scores, news). Gemini 3.x includes 5k searches/month free.
         tools=[types.Tool(google_search=types.GoogleSearch())],
@@ -202,6 +244,15 @@ class TextChatRequest(BaseModel):
     text: str
     api_key: str
     context: str = ""
+    model: str = ""
+    effort: str = ""
+
+
+def llm_choice_or_400(model: str, effort: str) -> LLMChoice | JSONResponse:
+    try:
+        return resolve_llm_choice(model, effort)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
 
 
 def transcode_to_wav(input_bytes: bytes) -> bytes:
@@ -259,10 +310,12 @@ def is_retryable_llm_error(e: Exception) -> bool:
 
 
 def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None = None,
-               voice: bool = False) -> str:
+               voice: bool = False, choice: LLMChoice | None = None) -> str:
     """Get a response from Gemini, optionally with conversation history and an
     (image_bytes, mime_type) attachment on the final user message. `voice`
-    selects the short, spoken-style prompt used when the reply goes to TTS."""
+    selects the short, spoken-style prompt used when the reply goes to TTS;
+    `choice` the model and effort (default: the server's)."""
+    choice = choice or resolve_llm_choice()
     contents = []
     if history:
         for msg in history:
@@ -278,13 +331,13 @@ def ask_gemini(text: str, history: list = None, image: tuple[bytes, str] | None 
     parts.append({"text": text})
     contents.append({"role": "user", "parts": parts})
 
-    config = gemini_config(voice)
+    config = gemini_config(voice, choice)
     # Retry transient failures (network blips, 503 high demand) with backoff.
     started = time.monotonic()
     for attempt in range(LLM_MAX_ATTEMPTS):
         try:
             response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=choice.model,
                 contents=contents,
                 config=config,
             )
@@ -374,15 +427,21 @@ async def chat(
     api_key: str = Form(...),
     context: str = Form(""),
     image: UploadFile | None = File(None),
+    model: str = Form(""),
+    effort: str = Form(""),
 ):
     """
     Full pipeline for trusted users (family/testers).
     Validates the shared access key, then runs STT -> LLM -> TTS.
     Optional 'context' field: JSON array of [{role, content}] for conversation history.
     Optional 'image' file: a photo the spoken question is about.
+    Optional 'model' / 'effort': see resolve_llm_choice.
     """
     if not verify_access_key(api_key):
         return JSONResponse(status_code=401, content={"error": "Invalid access key"})
+    choice = llm_choice_or_400(model, effort)
+    if isinstance(choice, JSONResponse):
+        return choice
 
     try:
         input_bytes = await read_upload_capped(file)
@@ -421,9 +480,9 @@ async def chat(
 
         t0 = time.time()
         assistant_text = await asyncio.to_thread(
-            ask_gemini, user_text, history=history, image=photo, voice=True
+            ask_gemini, user_text, history=history, image=photo, voice=True, choice=choice
         )
-        logger.info(f"[LLM] Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
+        logger.info(f"[LLM] {choice.model} budget {choice.thinking_budget}: Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
 
         t0 = time.time()
         mp3_bytes = await asyncio.to_thread(synthesize_speech, clip_for_speech(assistant_text))
@@ -453,6 +512,9 @@ async def text_chat(req: TextChatRequest):
     """
     if not verify_access_key(req.api_key):
         return JSONResponse(status_code=401, content={"error": "Invalid access key"})
+    choice = llm_choice_or_400(req.model, req.effort)
+    if isinstance(choice, JSONResponse):
+        return choice
 
     try:
         if not req.text.strip():
@@ -466,8 +528,8 @@ async def text_chat(req: TextChatRequest):
             logger.info(f"[TextChat] Conversation history: {len(history)} messages")
 
         t0 = time.time()
-        assistant_text = await asyncio.to_thread(ask_gemini, req.text, history=history)
-        logger.info(f"[TextChat] Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
+        assistant_text = await asyncio.to_thread(ask_gemini, req.text, history=history, choice=choice)
+        logger.info(f"[TextChat] {choice.model} budget {choice.thinking_budget}: Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
 
         return {"response_text": assistant_text}
     except Exception as e:
@@ -481,6 +543,8 @@ async def image_chat(
     api_key: str = Form(...),
     text: str = Form(""),
     context: str = Form(""),
+    model: str = Form(""),
+    effort: str = Form(""),
 ):
     """
     Photo question for trusted users. Validates access key, sends the image
@@ -488,6 +552,9 @@ async def image_chat(
     """
     if not verify_access_key(api_key):
         return JSONResponse(status_code=401, content={"error": "Invalid access key"})
+    choice = llm_choice_or_400(model, effort)
+    if isinstance(choice, JSONResponse):
+        return choice
 
     try:
         photo = await read_image_upload(file)
@@ -504,9 +571,9 @@ async def image_chat(
 
         t0 = time.time()
         assistant_text = await asyncio.to_thread(
-            ask_gemini, question, history=history, image=(input_bytes, mime_type)
+            ask_gemini, question, history=history, image=(input_bytes, mime_type), choice=choice
         )
-        logger.info(f"[Image] Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
+        logger.info(f"[Image] {choice.model} budget {choice.thinking_budget}: Response {len(assistant_text)} chars ({time.time() - t0:.2f}s)")
 
         return {"response_text": assistant_text}
     except Exception as e:

@@ -930,6 +930,8 @@ class TestGeminiRetryPolicy:
         assert mock_client.models.generate_content.call_count == 1
 
     def test_worst_case_llm_time_fits_client_timeout(self):
+        """Requests without an effort (the watch, older builds) still fit the
+        60s those apps wait."""
         import main
         worst = (main.LLM_RETRY_CUTOFF_SECONDS
                  + main.LLM_BACKOFF_SECONDS * 2 ** (main.LLM_MAX_ATTEMPTS - 2)
@@ -977,10 +979,184 @@ class TestClientPromptsMatchServer:
         import main
         assert self._swift_prompt("textPrompt") == main.TEXT_SYSTEM_PROMPT
 
-    def test_byok_model_and_thinking_budget_in_sync(self):
+
+
+# --- Model / effort chooser -------------------------------------------------
+
+AI_CHOICE_SWIFT = pathlib.Path(__file__).parent.parent / "Shared/AIChoice.swift"
+
+
+def _swift_switch(var_name: str) -> dict:
+    """`case .low: return 512` pairs from the Swift computed property `var_name`."""
+    import re
+    swift = AI_CHOICE_SWIFT.read_text()
+    start = swift.index(f"var {var_name}:")
+    block = swift[start:swift.index("\n    }\n", start)]
+    return {k: float(v) for k, v in re.findall(r"case \.(\w+): return (-?[\d.]+)", block)}
+
+
+class TestModelChoiceInSyncWithApp:
+    """The iPhone sends these values (and BYOK uses them directly), so the
+    Swift lists must match the server's allowlist exactly."""
+
+    def test_models_match(self):
         import re
         import main
+        swift = AI_CHOICE_SWIFT.read_text()
+        models = re.findall(r'case \w+ = "(gemini-[^"]+)"', swift)
+        assert tuple(models) == main.ALLOWED_MODELS
+
+    def test_thinking_budgets_match(self):
+        import main
+        assert _swift_switch("thinkingBudget") == {k: float(v) for k, v in main.EFFORT_THINKING_BUDGET.items()}
+
+    def test_app_defaults_match_server_defaults(self):
+        """The watch never picks, so it sends the defaults; they must behave
+        exactly like a request with no choice at all."""
+        import re
+        import main
+        swift = AI_CHOICE_SWIFT.read_text()
+        default_case = re.search(r"static let defaultModel: AIModel = \.(\w+)", swift).group(1)
+        default_model = re.search(rf'case {default_case} = "([^"]+)"', swift).group(1)
+        default_effort = re.search(r"static let defaultEffort: AIEffort = \.(\w+)", swift).group(1)
+        assert main.resolve_llm_choice(default_model, default_effort) == main.resolve_llm_choice()
+
+    @pytest.mark.parametrize("effort", ["low", "medium", "high"])
+    def test_app_waits_longer_than_server_worst_case(self, effort):
+        """Worst case on the server: a failure just before the retry cutoff,
+        the longest backoff, then a full attempt at this effort, plus speech
+        for a voice answer. The app must still be waiting."""
+        import main
+        tts_allowance = 10
+        worst = (main.LLM_RETRY_CUTOFF_SECONDS
+                 + main.LLM_BACKOFF_SECONDS * 2 ** (main.LLM_MAX_ATTEMPTS - 2)
+                 + main.EFFORT_ATTEMPT_TIMEOUT_SECONDS[effort]
+                 + tts_allowance)
+        assert worst <= _swift_switch("requestTimeout")[effort]
+
+    def test_long_requests_use_a_session_that_allows_them(self):
+        """URLSession's resource timeout caps a whole task; the session used
+        for medium/high must allow the longest requestTimeout."""
+        import re
         swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
-        assert re.search(r'static let geminiModel = "([^"]+)"', swift).group(1) == main.GEMINI_MODEL
-        budget = re.search(r'"thinkingBudget": (-?\d+)', swift).group(1)
-        assert int(budget) == main.GEMINI_THINKING_BUDGET
+        long_session = swift[swift.index("private let longURLSession"):]
+        resource = float(re.search(r"timeoutIntervalForResource = (\d+)", long_session).group(1))
+        assert resource >= max(_swift_switch("requestTimeout").values())
+
+
+class TestResolveLLMChoice:
+    def test_blank_means_server_default(self):
+        import main
+        c = main.resolve_llm_choice()
+        assert c == main.LLMChoice(main.GEMINI_MODEL, main.GEMINI_THINKING_BUDGET,
+                                   main.LLM_ATTEMPT_TIMEOUT_SECONDS)
+        assert main.resolve_llm_choice("  ", "") == c
+
+    @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"])
+    @pytest.mark.parametrize("effort,budget,timeout", [("low", 512, 25), ("medium", 4096, 60), ("high", 16384, 120)])
+    def test_allowed_choices(self, model, effort, budget, timeout):
+        import main
+        assert main.resolve_llm_choice(model, effort) == main.LLMChoice(model, budget, timeout)
+
+    def test_effort_is_case_insensitive(self):
+        import main
+        assert main.resolve_llm_choice("", "HIGH").thinking_budget == 16384
+
+    @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-3.8-flash", "gpt-4o", "../x"])
+    def test_unknown_model_rejected(self, model):
+        import main
+        with pytest.raises(ValueError):
+            main.resolve_llm_choice(model, "low")
+
+    @pytest.mark.parametrize("effort", ["max", "dynamic", "-1", "16384"])
+    def test_unknown_effort_rejected(self, effort):
+        import main
+        with pytest.raises(ValueError):
+            main.resolve_llm_choice("gemini-4-neon", effort)
+
+
+class TestAskGeminiUsesChoice:
+    @patch("main.types")
+    @patch("main.gemini_client")
+    def test_model_budget_and_timeout_reach_the_api_call(self, mock_client, mock_types):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        main.ask_gemini("Hi", choice=main.resolve_llm_choice("gemini-4-carbon", "high"))
+        assert mock_client.models.generate_content.call_args.kwargs["model"] == "gemini-4-carbon"
+        mock_types.ThinkingConfig.assert_called_once_with(thinking_budget=16384)
+        mock_types.HttpOptions.assert_called_once_with(timeout=120_000)
+
+    @patch("main.types")
+    @patch("main.gemini_client")
+    def test_no_choice_uses_server_default(self, mock_client, mock_types):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        main.ask_gemini("Hi")
+        assert mock_client.models.generate_content.call_args.kwargs["model"] == main.GEMINI_MODEL
+        mock_types.ThinkingConfig.assert_called_once_with(thinking_budget=main.GEMINI_THINKING_BUDGET)
+
+
+class TestEndpointsPassChoice:
+    CARBON_HIGH = {"model": "gemini-4-carbon", "effort": "high"}
+
+    @patch("main.ask_gemini", return_value="Answer")
+    def test_text(self, mock_llm):
+        import main
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY, **self.CARBON_HIGH})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+
+    @patch("main.ask_gemini", return_value="Answer")
+    def test_text_without_choice_uses_default(self, mock_llm):
+        import main
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["choice"] == main.resolve_llm_choice()
+
+    @patch("main.ask_gemini")
+    def test_text_rejects_unknown_model(self, mock_llm):
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY, "model": "gemini-4-argon"})
+        assert r.status_code == 400
+        assert "Unknown model" in r.json()["error"]
+        mock_llm.assert_not_called()
+
+    @patch("main.ask_gemini")
+    def test_bad_choice_with_bad_key_is_401_not_400(self, mock_llm):
+        """Auth first: an unauthenticated caller learns nothing about the allowlist."""
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": "wrong", "model": "nope"})
+        assert r.status_code == 401
+
+    @patch("main.ask_gemini", return_value="Answer")
+    def test_image(self, mock_llm):
+        import main
+        r = client.post("/v1/image", files={"file": ("p.jpg", FAKE_JPEG, "image/jpeg")},
+                        data={"api_key": VALID_KEY, "text": "What?", **self.CARBON_HIGH})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+
+    @patch("main.ask_gemini")
+    def test_image_rejects_unknown_effort(self, mock_llm):
+        r = client.post("/v1/image", files={"file": ("p.jpg", FAKE_JPEG, "image/jpeg")},
+                        data={"api_key": VALID_KEY, "effort": "max"})
+        assert r.status_code == 400
+        mock_llm.assert_not_called()
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="Hi there")
+    @patch("main.transcribe", return_value="Hello")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat(self, _t, _s, mock_llm, _tts):
+        import main
+        r = client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                        data={"api_key": VALID_KEY, **self.CARBON_HIGH})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+
+    @patch("main.ask_gemini")
+    @patch("main.transcode_to_wav")
+    def test_chat_rejects_bad_choice_before_transcribing(self, mock_transcode, mock_llm):
+        r = client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                        data={"api_key": VALID_KEY, "model": "gemini-4-argon"})
+        assert r.status_code == 400
+        mock_transcode.assert_not_called()
+        mock_llm.assert_not_called()

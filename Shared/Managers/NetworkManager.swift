@@ -26,6 +26,24 @@ final class NetworkManager: NSObject, ObservableObject {
         return URLSession(configuration: config)
     }()
 
+    /// For medium/high effort answers, which can legitimately take up to
+    /// `AIEffort.requestTimeout` (180s): the session's resource timeout caps
+    /// the whole task, so the 120s session above would cut them off. Kept
+    /// separate so an offline device still gives up on ordinary requests
+    /// after 120s.
+    private let longURLSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 300
+        config.httpAdditionalHeaders = ["ngrok-skip-browser-warning": "true"]
+        config.waitsForConnectivity = true
+        return URLSession(configuration: config)
+    }()
+
+    private func session(for request: URLRequest) -> URLSession {
+        request.timeoutInterval > 60 ? longURLSession : urlSession
+    }
+
     /// Extra attempts after the first one for a transient failure.
     private static let maxRetries = 2
     /// Delay before the first retry; doubles for each attempt after that.
@@ -84,10 +102,23 @@ final class NetworkManager: NSObject, ObservableObject {
     private static let voicePrompt = "You are a helpful voice assistant on an Apple Watch and iPhone. Your reply is read aloud, so answer in 2-4 natural spoken sentences: enough to actually answer the question, never padded. Never use markdown, lists, or special formatting."
     private static let textPrompt = "You are a helpful assistant in a chat app on an iPhone and Apple Watch. Lead with the direct answer, then give the useful detail: usually one to three short paragraphs, longer only when the question genuinely needs it (step-by-step instructions, comparisons). Use plain text only: no markdown symbols such as ** or #. For a list, put each item on its own line starting with \"- \"."
 
-    // Same model and thinking cap as the server (GEMINI_MODEL /
-    // GEMINI_THINKING_BUDGET): uncapped, Hydrogen thinks for up to ~27s.
-    private static let geminiModel = "gemini-4-hydrogen"
-    private static let geminiGenerationConfig: [String: Any] = ["thinkingConfig": ["thinkingBudget": 512]]
+    /// Model and effort from the model menu (AIChoice.swift). Read when each
+    /// request is built, so a change applies to the next question.
+    private struct LLMChoice {
+        let model: AIModel
+        let effort: AIEffort
+
+        static var current: LLMChoice { LLMChoice(model: .current, effort: .current) }
+
+        var geminiURL: URL? {
+            URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")
+        }
+        /// Same capped thinking budgets as the server: uncapped, Hydrogen
+        /// thinks for up to ~27s and Carbon up to ~95s.
+        var geminiGenerationConfig: [String: Any] {
+            ["thinkingConfig": ["thinkingBudget": effort.thinkingBudget]]
+        }
+    }
 
     private static func systemPrompt(voice: Bool) -> String {
         voice ? voicePrompt : textPrompt
@@ -181,10 +212,11 @@ final class NetworkManager: NSObject, ObservableObject {
         }
 
         let task: URLSessionTask
+        let session = session(for: request)
         if let body = body {
-            task = urlSession.uploadTask(with: request, from: body, completionHandler: handler)
+            task = session.uploadTask(with: request, from: body, completionHandler: handler)
         } else {
-            task = urlSession.dataTask(with: request, completionHandler: handler)
+            task = session.dataTask(with: request, completionHandler: handler)
         }
         task.resume()
     }
@@ -214,7 +246,7 @@ final class NetworkManager: NSObject, ObservableObject {
             // Retrying on the same pooled connection would just fail the same
             // way. `flush` closes idle sockets so the retry opens a fresh
             // TCP/TLS connection.
-            urlSession.flush(completionHandler: again)
+            session(for: request).flush(completionHandler: again)
         } else {
             again()
         }
@@ -428,11 +460,14 @@ final class NetworkManager: NSObject, ObservableObject {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
+        let choice = LLMChoice.current
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = choice.effort.requestTimeout
 
-        var body: [String: String] = ["text": text, "api_key": apiKey]
+        var body: [String: String] = ["text": text, "api_key": apiKey,
+                                      "model": choice.model.rawValue, "effort": choice.effort.rawValue]
 
         if !history.isEmpty {
             var contextMessages: [[String: String]] = []
@@ -474,14 +509,18 @@ final class NetworkManager: NSObject, ObservableObject {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
+        let choice = LLMChoice.current
         let boundary = UUID().uuidString
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = choice.effort.requestTimeout
 
         var body = Data()
         body.appendFormField(boundary: boundary, name: "api_key", value: apiKey)
         body.appendFormField(boundary: boundary, name: "text", value: text)
+        body.appendFormField(boundary: boundary, name: "model", value: choice.model.rawValue)
+        body.appendFormField(boundary: boundary, name: "effort", value: choice.effort.rawValue)
 
         if !history.isEmpty {
             var contextMessages: [[String: String]] = []
@@ -535,8 +574,13 @@ final class NetworkManager: NSObject, ObservableObject {
             return
         }
 
+        let choice = LLMChoice.current
+        request.timeoutInterval = choice.effort.requestTimeout
+
         var body = Data()
         body.appendFormField(boundary: boundary, name: "api_key", value: apiKey)
+        body.appendFormField(boundary: boundary, name: "model", value: choice.model.rawValue)
+        body.appendFormField(boundary: boundary, name: "effort", value: choice.effort.rawValue)
 
         if !history.isEmpty {
             var contextMessages: [[String: String]] = []
@@ -729,13 +773,15 @@ final class NetworkManager: NSObject, ObservableObject {
     }
 
     private func callGemini(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(NetworkManager.geminiModel):generateContent") else {
+        let choice = LLMChoice.current
+        guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = choice.effort.requestTimeout
         // Key goes in a header, not the URL: query strings leak into URL caches,
         // proxy logs, and error metadata.
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
@@ -750,7 +796,7 @@ final class NetworkManager: NSObject, ObservableObject {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": NetworkManager.systemPrompt(voice: voice)]]],
             "contents": contents,
-            "generationConfig": NetworkManager.geminiGenerationConfig
+            "generationConfig": choice.geminiGenerationConfig
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -784,13 +830,15 @@ final class NetworkManager: NSObject, ObservableObject {
     }
 
     private func callGeminiImage(imageData: Data, text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(NetworkManager.geminiModel):generateContent") else {
+        let choice = LLMChoice.current
+        guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = choice.effort.requestTimeout
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
         var contents: [[String: Any]] = []
@@ -806,7 +854,7 @@ final class NetworkManager: NSObject, ObservableObject {
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": NetworkManager.systemPrompt(voice: voice)]]],
             "contents": contents,
-            "generationConfig": NetworkManager.geminiGenerationConfig
+            "generationConfig": choice.geminiGenerationConfig
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
