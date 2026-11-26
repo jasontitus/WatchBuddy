@@ -138,9 +138,6 @@ struct ContentView: View {
                     Image(systemName: "gear")
                 }
             }
-            ToolbarItem(placement: .principal) {
-                modelMenu
-            }
             ToolbarItem(placement: .topBarTrailing) {
                 if !chatMessages.isEmpty {
                     Button(action: newConversation) {
@@ -217,8 +214,8 @@ struct ContentView: View {
 
     // MARK: - Model menu
 
-    /// Title-bar pulldown for the model and how hard it thinks, as in other
-    /// AI chat apps. Applies from the next question on.
+    /// Chip under the message field for the model and how hard it thinks,
+    /// where other AI chat apps put it. Applies from the next question on.
     private var modelMenu: some View {
         Menu {
             Picker("Model", selection: $aiModel) {
@@ -247,19 +244,23 @@ struct ContentView: View {
                 .pickerStyle(.inline)
             }
         } label: {
-            VStack(spacing: 0) {
-                HStack(spacing: 3) {
-                    Text(aiModel.title)
-                        .font(.headline)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
-                }
-                Text("\(aiEffort.title) effort")
-                    .font(.caption2)
+            HStack(spacing: 5) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(.blue)
+                Text(aiModel.title)
+                    .fontWeight(.semibold)
+                Text("· \(aiEffort.title) effort")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
             }
+            .font(.footnote)
             .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color(.systemGray6)))
+            .contentShape(Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Model: \(aiModel.title), \(aiEffort.title) effort")
             .accessibilityHint("Choose the model and how hard it thinks")
@@ -377,6 +378,17 @@ struct ContentView: View {
     }
 
     private var textInputBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            messageRow
+            // Lined up under the message field (past the camera button).
+            modelMenu
+                .padding(.leading, 40)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var messageRow: some View {
         HStack(spacing: 10) {
             attachMenu
 
@@ -405,8 +417,6 @@ struct ContentView: View {
                 .disabled(!canRecord)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     private var attachMenu: some View {
