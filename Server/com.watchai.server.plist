@@ -21,7 +21,7 @@
         <key>PORT</key>
         <string>8333</string>
         <key>HOST</key>
-        <string>0.0.0.0</string>
+        <string>127.0.0.1</string>
         <key>ACCESS_KEY</key>
         <string>YOUR_ACCESS_KEY</string>
         <key>PATH</key>

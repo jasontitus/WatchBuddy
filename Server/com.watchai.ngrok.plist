@@ -9,8 +9,9 @@
     <array>
         <string>/opt/homebrew/bin/ngrok</string>
         <string>http</string>
-        <string>8333</string>
+        <string>http://127.0.0.1:8333</string>
         <string>--url=https://YOUR_NGROK_DOMAIN</string>
+        <string>--traffic-policy-file=ngrok-tls-policy.yml</string>
         <string>--log=stdout</string>
         <string>--log-format=logfmt</string>
     </array>
