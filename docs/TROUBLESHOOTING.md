@@ -1,5 +1,25 @@
 # Troubleshooting network failures
 
+## Checking tunnel TLS and the local origin
+
+The ngrok launch agent uses [`Server/ngrok-tls-policy.yml`](../Server/ngrok-tls-policy.yml)
+to require TLS 1.3 at the public endpoint. Use the same policy for any second
+ngrok agent on the Mac. The WatchAI server listens only on `127.0.0.1:8333`;
+point its local ngrok agent at `http://127.0.0.1:8333`, not `localhost`, which
+can resolve to IPv6.
+
+```bash
+tunnel=YOUR_TUNNEL_DOMAIN
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8333/health
+curl -fsS -o /dev/null -w '%{http_code}\n' --tlsv1.3 "https://$tunnel/health"
+openssl s_client -connect "$tunnel:443" -servername "$tunnel" -tls1_2 </dev/null
+```
+
+Both health checks should return `200`; the TLS 1.2 handshake should fail with
+a protocol-version alert. If the handshake succeeds with TLS 1.3 but the
+public health check fails, check the agent's upstream address and the local
+health check before changing TLS settings.
+
 ## "Server error: A TLS error caused the secure connection to fail."
 
 That banner is Apple's wording for `URLError.secureConnectionFailed` (`-1200`),
