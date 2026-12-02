@@ -23,7 +23,7 @@ struct ContentView: View {
     @State private var responseURL: URL?
     @State private var responseText: String?
     @State private var questionText: String?
-    @State private var conversationHistory: [(question: String, answer: String)] = []
+    @State private var conversationHistory: [ChatTurn] = []
     @State private var errorMessage: String?
     /// Bumped on every send and on cancel, so a reply to a request the user
     /// has since cancelled is dropped instead of taking over the screen.
@@ -387,10 +387,10 @@ struct ContentView: View {
 
     /// Stored history plus the exchange currently on screen, which only joins
     /// the history once the user follows up on it.
-    private var historyWithCurrentTurn: [(question: String, answer: String)] {
+    private var historyWithCurrentTurn: [ChatTurn] {
         var history = conversationHistory
         if let q = questionText, let a = responseText {
-            history.append((question: q, answer: a))
+            history.append(ChatTurn(question: q, answer: a))
             if history.count > maxHistoryTurns {
                 history.removeFirst(history.count - maxHistoryTurns)
             }

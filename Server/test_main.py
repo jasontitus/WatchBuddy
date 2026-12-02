@@ -864,7 +864,7 @@ class TestChatWithPhoto:
         )
         assert r.status_code == 200
         assert mock_llm.call_args.args[0] == "What color is this?"
-        assert mock_llm.call_args.kwargs["image"] == (FAKE_JPEG, "image/jpeg")
+        assert mock_llm.call_args.kwargs["images"] == [(FAKE_JPEG, "image/jpeg")]
 
     @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
     @patch("main.ask_gemini", return_value="Hi")
@@ -873,7 +873,7 @@ class TestChatWithPhoto:
     def test_chat_without_photo_sends_no_image(self, _t, _s, mock_llm, _tts):
         client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
                     data={"api_key": VALID_KEY})
-        assert mock_llm.call_args.kwargs["image"] is None
+        assert mock_llm.call_args.kwargs["images"] == []
 
     @patch("main.ask_gemini")
     @patch("main.transcode_to_wav")
@@ -1011,15 +1011,19 @@ class TestModelChoiceInSyncWithApp:
         assert _swift_switch("thinkingBudget") == {k: float(v) for k, v in main.EFFORT_THINKING_BUDGET.items()}
 
     def test_app_defaults_match_server_defaults(self):
-        """The watch never picks, so it sends the defaults; they must behave
-        exactly like a request with no choice at all."""
+        """The watch never picks, so it sends the defaults; they must give the
+        same model and thinking as a request with no choice at all. (Only the
+        time limit differs: a blank effort keeps 25s for builds from before the
+        model menu, whose request timeout is 60s.)"""
         import re
         import main
         swift = AI_CHOICE_SWIFT.read_text()
         default_case = re.search(r"static let defaultModel: AIModel = \.(\w+)", swift).group(1)
         default_model = re.search(rf'case {default_case} = "([^"]+)"', swift).group(1)
         default_effort = re.search(r"static let defaultEffort: AIEffort = \.(\w+)", swift).group(1)
-        assert main.resolve_llm_choice(default_model, default_effort) == main.resolve_llm_choice()
+        sent, blank = main.resolve_llm_choice(default_model, default_effort), main.resolve_llm_choice()
+        assert (sent.model, sent.thinking_budget) == (blank.model, blank.thinking_budget)
+        assert blank.attempt_timeout == main.LLM_ATTEMPT_TIMEOUT_SECONDS
 
     @pytest.mark.parametrize("effort", ["low", "medium", "high"])
     def test_app_waits_longer_than_server_worst_case(self, effort):
@@ -1034,14 +1038,20 @@ class TestModelChoiceInSyncWithApp:
                  + tts_allowance)
         assert worst <= _swift_switch("requestTimeout")[effort]
 
-    def test_long_requests_use_a_session_that_allows_them(self):
-        """URLSession's resource timeout caps a whole task; the session used
-        for medium/high must allow the longest requestTimeout."""
+    @pytest.mark.parametrize("effort", ["low", "medium", "high"])
+    def test_each_request_goes_to_a_session_that_allows_it(self, effort):
+        """URLSession's resource timeout caps a whole task (a request's own
+        timeoutInterval does not lift it), so whichever session
+        session(for:) picks for this effort must allow its requestTimeout."""
         import re
         swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
+        short_session = swift[swift.index("private let urlSession"):swift.index("private let longURLSession")]
         long_session = swift[swift.index("private let longURLSession"):]
-        resource = float(re.search(r"timeoutIntervalForResource = (\d+)", long_session).group(1))
-        assert resource >= max(_swift_switch("requestTimeout").values())
+        resource = lambda src: float(re.search(r"timeoutIntervalForResource = (\d+)", src).group(1))
+        threshold = float(re.search(r"request\.timeoutInterval > (\d+) \? longURLSession : urlSession", swift).group(1))
+        timeout = _swift_switch("requestTimeout")[effort]
+        chosen = long_session if timeout > threshold else short_session
+        assert timeout <= resource(chosen)
 
 
 class TestResolveLLMChoice:
@@ -1053,7 +1063,7 @@ class TestResolveLLMChoice:
         assert main.resolve_llm_choice("  ", "") == c
 
     @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"])
-    @pytest.mark.parametrize("effort,budget,timeout", [("low", 512, 25), ("medium", 4096, 60), ("high", 16384, 120)])
+    @pytest.mark.parametrize("effort,budget,timeout", [("low", 512, 45), ("medium", 4096, 120), ("high", 16384, 240)])
     def test_allowed_choices(self, model, effort, budget, timeout):
         import main
         assert main.resolve_llm_choice(model, effort) == main.LLMChoice(model, budget, timeout)
@@ -1084,7 +1094,7 @@ class TestAskGeminiUsesChoice:
         main.ask_gemini("Hi", choice=main.resolve_llm_choice("gemini-4-carbon", "high"))
         assert mock_client.models.generate_content.call_args.kwargs["model"] == "gemini-4-carbon"
         mock_types.ThinkingConfig.assert_called_once_with(thinking_budget=16384)
-        mock_types.HttpOptions.assert_called_once_with(timeout=120_000)
+        mock_types.HttpOptions.assert_called_once_with(timeout=240_000)
 
     @patch("main.types")
     @patch("main.gemini_client")
@@ -1104,7 +1114,7 @@ class TestEndpointsPassChoice:
         import main
         r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY, **self.CARBON_HIGH})
         assert r.status_code == 200
-        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 240)
 
     @patch("main.ask_gemini", return_value="Answer")
     def test_text_without_choice_uses_default(self, mock_llm):
@@ -1132,7 +1142,7 @@ class TestEndpointsPassChoice:
         r = client.post("/v1/image", files={"file": ("p.jpg", FAKE_JPEG, "image/jpeg")},
                         data={"api_key": VALID_KEY, "text": "What?", **self.CARBON_HIGH})
         assert r.status_code == 200
-        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 240)
 
     @patch("main.ask_gemini")
     def test_image_rejects_unknown_effort(self, mock_llm):
@@ -1150,7 +1160,7 @@ class TestEndpointsPassChoice:
         r = client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
                         data={"api_key": VALID_KEY, **self.CARBON_HIGH})
         assert r.status_code == 200
-        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 120)
+        assert mock_llm.call_args.kwargs["choice"] == main.LLMChoice("gemini-4-carbon", 16384, 240)
 
     @patch("main.ask_gemini")
     @patch("main.transcode_to_wav")
@@ -1160,3 +1170,362 @@ class TestEndpointsPassChoice:
         assert r.status_code == 400
         mock_transcode.assert_not_called()
         mock_llm.assert_not_called()
+
+
+class TestMultiplePhotos:
+    """Several photos in one message, with or without text."""
+
+    JPEG2 = b"\xff\xd8\xff\xe1" + b"\x01" * 200
+
+    @patch("main.ask_gemini", return_value="Front and back of the shirt.")
+    def test_image_passes_all_photos_in_order(self, mock_llm):
+        r = client.post("/v1/image",
+                        files=[("file", ("1.jpg", FAKE_JPEG, "image/jpeg")),
+                               ("file", ("2.png", self.JPEG2, "image/png"))],
+                        data={"api_key": VALID_KEY, "text": "Which is nicer?"})
+        assert r.status_code == 200
+        assert mock_llm.call_args.args[0] == "Which is nicer?"
+        assert mock_llm.call_args.kwargs["images"] == [(FAKE_JPEG, "image/jpeg"), (self.JPEG2, "image/png")]
+
+    @patch("main.ask_gemini", return_value="ok")
+    def test_photos_without_text_are_not_asked_whats_in_this_photo(self, mock_llm):
+        """A photo sent alone often continues the conversation, so the stand-in
+        prompt points the model at the context instead of asking for a
+        description of the photo."""
+        import main
+        r = client.post("/v1/image",
+                        files=[("file", ("1.jpg", FAKE_JPEG, "image/jpeg")),
+                               ("file", ("2.jpg", self.JPEG2, "image/jpeg"))],
+                        data={"api_key": VALID_KEY, "text": "   "})
+        assert r.status_code == 200
+        prompt = mock_llm.call_args.args[0]
+        assert prompt == main.photo_only_prompt(2)
+        assert "2 photos" in prompt and "context of the conversation" in prompt
+        assert "What's in this photo" not in prompt
+
+    def test_photo_only_prompt_wording(self):
+        import main
+        assert "sent a photo with no message" in main.photo_only_prompt(1)
+        assert "sent 3 photos with no message" in main.photo_only_prompt(3)
+
+    @patch("main.ask_gemini")
+    def test_too_many_photos_rejected(self, mock_llm):
+        import main
+        files = [("file", (f"{i}.jpg", FAKE_JPEG, "image/jpeg")) for i in range(main.MAX_IMAGES + 1)]
+        r = client.post("/v1/image", files=files, data={"api_key": VALID_KEY})
+        assert r.status_code == 400
+        assert "Too many photos" in r.json()["error"]
+        mock_llm.assert_not_called()
+
+    @patch("main.ask_gemini", return_value="ok")
+    def test_max_photos_accepted(self, mock_llm):
+        import main
+        files = [("file", (f"{i}.jpg", FAKE_JPEG, "image/jpeg")) for i in range(main.MAX_IMAGES)]
+        r = client.post("/v1/image", files=files, data={"api_key": VALID_KEY})
+        assert r.status_code == 200
+        assert len(mock_llm.call_args.kwargs["images"]) == main.MAX_IMAGES
+
+    @patch("main.ask_gemini")
+    def test_one_bad_photo_rejects_the_message(self, mock_llm):
+        r = client.post("/v1/image",
+                        files=[("file", ("1.jpg", FAKE_JPEG, "image/jpeg")),
+                               ("file", ("x.pdf", b"%PDF", "application/pdf"))],
+                        data={"api_key": VALID_KEY})
+        assert r.status_code == 400
+        mock_llm.assert_not_called()
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="Both are blue.")
+    @patch("main.transcribe", return_value="What color are these?")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_voice_question_with_several_photos(self, _t, _s, mock_llm, _tts):
+        r = client.post("/v1/chat",
+                        files=[("file", ("a.m4a", FAKE_AUDIO, "audio/mp4")),
+                               ("image", ("1.jpg", FAKE_JPEG, "image/jpeg")),
+                               ("image", ("2.jpg", self.JPEG2, "image/jpeg"))],
+                        data={"api_key": VALID_KEY})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["images"] == [(FAKE_JPEG, "image/jpeg"), (self.JPEG2, "image/jpeg")]
+
+    @patch("main.ask_gemini")
+    @patch("main.transcode_to_wav")
+    def test_voice_with_too_many_photos_rejected_before_transcoding(self, mock_transcode, mock_llm):
+        import main
+        files = [("file", ("a.m4a", FAKE_AUDIO, "audio/mp4"))]
+        files += [("image", (f"{i}.jpg", FAKE_JPEG, "image/jpeg")) for i in range(main.MAX_IMAGES + 1)]
+        r = client.post("/v1/chat", files=files, data={"api_key": VALID_KEY})
+        assert r.status_code == 400
+        mock_transcode.assert_not_called()
+        mock_llm.assert_not_called()
+
+    @patch("main.gemini_client")
+    def test_ask_gemini_puts_photos_before_the_text(self, mock_client):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        main.ask_gemini("Compare", images=[(FAKE_JPEG, "image/jpeg"), (self.JPEG2, "image/png")])
+        last = mock_client.models.generate_content.call_args.kwargs["contents"][-1]
+        assert last["role"] == "user"
+        assert last["parts"] == [
+            {"inline_data": {"mime_type": "image/jpeg", "data": FAKE_JPEG}},
+            {"inline_data": {"mime_type": "image/png", "data": self.JPEG2}},
+            {"text": "Compare"},
+        ]
+
+
+class FakeHttpxReadTimeout(Exception):
+    """Stands in for httpx.ReadTimeout (what google-genai raises when the
+    HTTP client's own timeout fires)."""
+
+
+FakeHttpxReadTimeout.__name__ = "ReadTimeout"
+FakeHttpxReadTimeout.__module__ = "httpx"
+
+
+class TestTooSlowError:
+    """A model that runs past its time limit gets a message saying what to do,
+    not a bare 'ServerError'."""
+
+    @pytest.mark.parametrize("error", [FakeAPIError(504), FakeHttpxReadTimeout("read timed out")])
+    def test_text_deadline_message(self, error):
+        with patch("main.ask_gemini", side_effect=error):
+            r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY,
+                                              "model": "gemini-4-carbon", "effort": "high"})
+        assert r.status_code == 500
+        msg = r.json()["error"]
+        assert "240s" in msg and "faster model or lower effort" in msg
+
+    @patch("main.ask_gemini", side_effect=FakeAPIError(504))
+    def test_image_deadline_message(self, _llm):
+        r = client.post("/v1/image", files={"file": ("p.jpg", FAKE_JPEG, "image/jpeg")},
+                        data={"api_key": VALID_KEY, "model": "gemini-4-neon", "effort": "medium"})
+        assert r.status_code == 500
+        assert "120s" in r.json()["error"]
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", side_effect=FakeAPIError(504))
+    @patch("main.transcribe", return_value="Hello")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_chat_deadline_message(self, _t, _s, _llm, _tts):
+        r = client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                        data={"api_key": VALID_KEY, "effort": "low"})
+        assert r.status_code == 500
+        assert "45s" in r.json()["error"]
+
+    @patch("main.ask_gemini", side_effect=FakeAPIError(503))
+    def test_other_failures_keep_the_generic_message(self, _llm):
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY})
+        assert r.status_code == 500
+        assert r.json()["error"] == "TextChat failed: FakeAPIError"
+
+    def test_real_gemini_deadline_error_is_recognized(self):
+        """google.genai is mocked in this module, so ask the real package (in
+        a subprocess) what the error the server logged on 2026-11-30 looks
+        like, and check that shape; and that httpx's timeouts count too."""
+        import subprocess
+        import main
+        probe = subprocess.run([sys.executable, "-c", (
+            "from google.genai import errors\n"
+            "for code, status in ((504, 'DEADLINE_EXCEEDED'), (503, 'UNAVAILABLE')):\n"
+            "    e = errors.ServerError(code, {'error': {'code': code, 'status': status, 'message': 'm'}})\n"
+            "    print(repr((e.code, str(e))))\n"
+            "import httpx; print(repr((httpx.ReadTimeout.__module__, httpx.ReadTimeout.__name__)))\n"
+            "print(repr((httpx.ConnectTimeout.__module__, httpx.ConnectTimeout.__name__)))\n")],
+            capture_output=True, text=True, check=True)
+        import ast
+        (code504, msg504), (code503, msg503), read_timeout, connect_timeout = [
+            ast.literal_eval(line) for line in probe.stdout.splitlines()]
+
+        def httpx_like(module_and_name):
+            module, name = module_and_name
+            return type(name, (Exception,), {"__module__": module})("timed out")
+
+        class Real(Exception):
+            def __init__(self, code, msg):
+                super().__init__(msg)
+                self.code = code
+
+        assert main.is_deadline_error(Real(code504, msg504))
+        assert not main.is_deadline_error(Real(code503, msg503))
+        assert main.is_deadline_error(httpx_like(read_timeout))
+        # A connection that never opened isn't a slow model.
+        assert not main.is_deadline_error(httpx_like(connect_timeout))
+
+    def test_other_timeouts_are_not_blamed_on_the_model(self):
+        """ffmpeg hanging (subprocess.TimeoutExpired) inside /v1/chat must not
+        tell the user to pick a faster model."""
+        import subprocess
+        import main
+        assert not main.is_deadline_error(subprocess.TimeoutExpired(["ffmpeg"], 30))
+        assert not main.is_deadline_error(TimeoutError("socket"))
+
+    @patch("main.transcode_to_wav")
+    def test_chat_transcode_timeout_gets_generic_message(self, mock_transcode):
+        import subprocess
+        mock_transcode.side_effect = subprocess.TimeoutExpired(["ffmpeg"], 30)
+        r = client.post("/v1/chat", files={"file": ("a.m4a", FAKE_AUDIO, "audio/mp4")},
+                        data={"api_key": VALID_KEY})
+        assert r.status_code == 500
+        assert r.json()["error"] == "Chat failed: TimeoutExpired"
+
+
+class TestPhotoLimitsInSyncWithApp:
+    NETWORK_SWIFT = pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift"
+
+    def test_max_photos_match(self):
+        import re
+        import main
+        swift = self.NETWORK_SWIFT.read_text()
+        assert int(re.search(r"static let maxPhotosPerMessage = (\d+)", swift).group(1)) == main.MAX_IMAGES
+
+    def test_photo_only_prompt_matches_byok(self):
+        """BYOK calls Gemini directly, so it carries its own copy."""
+        import main
+        swift = self.NETWORK_SWIFT.read_text()
+        for count in (1, 3):
+            server = main.photo_only_prompt(count)
+            photos = "a photo" if count == 1 else f"{count} photos"
+            # The Swift template interpolates \(photos) where the server has {photos}.
+            swift_template = main.PHOTO_ONLY_PROMPT.replace("{photos}", r"\(photos)")
+            assert swift_template in swift, "photoOnlyPrompt text differs from PHOTO_ONLY_PROMPT"
+            assert server == main.PHOTO_ONLY_PROMPT.format(photos=photos)
+
+
+class TestEarlierPhotosInHistory:
+    """The app resends recent photos with the history, so photos sent in
+    separate messages can be compared ("here's the front... here's the back,
+    which fits better?")."""
+
+    A = (b"\xff\xd8A" + b"\x00" * 50, "image/jpeg")
+    B = (b"\xff\xd8B" + b"\x00" * 50, "image/jpeg")
+    C = (b"\xff\xd8C" + b"\x00" * 50, "image/jpeg")
+
+    def _ctx(self, *messages):
+        return json.dumps(list(messages))
+
+    def test_photos_go_to_the_messages_that_claim_them(self):
+        from main import parse_history
+        ctx = self._ctx({"role": "user", "content": "[Photo] front", "images": 1},
+                        {"role": "assistant", "content": "Nice shirt."},
+                        {"role": "user", "content": "[2 photos]", "images": 2},
+                        {"role": "assistant", "content": "The back and a detail."})
+        h = parse_history(ctx, [self.A, self.B, self.C])
+        assert h[0]["images"] == [self.A]
+        assert "images" not in h[1]
+        assert h[2]["images"] == [self.B, self.C]
+
+    def test_without_photos_history_is_unchanged(self):
+        from main import parse_history
+        ctx = self._ctx({"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"})
+        assert parse_history(ctx) == [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+
+    def test_a_dropped_message_still_uses_up_its_photos(self):
+        """Otherwise every later photo would shift onto the wrong message."""
+        from main import parse_history
+        ctx = self._ctx({"role": "user", "content": "   ", "images": 1},
+                        {"role": "user", "content": "second", "images": 1})
+        h = parse_history(ctx, [self.A, self.B])
+        assert h == [{"role": "user", "content": "second", "images": [self.B]}]
+
+    def test_trimmed_turns_take_their_photos_with_them(self):
+        from main import parse_history, MAX_HISTORY_TURNS
+        msgs = [{"role": "user", "content": "old", "images": 1}, {"role": "assistant", "content": "a"}]
+        for i in range(MAX_HISTORY_TURNS):
+            msgs += [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}]
+        msgs[-2]["images"] = 1
+        h = parse_history(json.dumps(msgs), [self.A, self.B])
+        assert all(m["content"] != "old" for m in h)
+        assert h[-2]["images"] == [self.B]
+        assert sum(len(m.get("images", [])) for m in h) == 1
+
+    @pytest.mark.parametrize("bad", [True, -1, "2", 1.5, None])
+    def test_bad_counts_claim_nothing(self, bad):
+        from main import parse_history
+        h = parse_history(self._ctx({"role": "user", "content": "q", "images": bad}), [self.A])
+        assert h == [{"role": "user", "content": "q"}]
+
+    def test_photos_on_answers_are_not_kept(self):
+        from main import parse_history
+        h = parse_history(self._ctx({"role": "assistant", "content": "a", "images": 1}), [self.A])
+        assert h == [{"role": "assistant", "content": "a"}]
+
+    @patch("main.gemini_client")
+    def test_ask_gemini_shows_earlier_photos_on_their_turn(self, mock_client):
+        import main
+        mock_client.models.generate_content.return_value = MagicMock(text="ok")
+        history = [{"role": "user", "content": "[Photo] front", "images": [self.A]},
+                   {"role": "assistant", "content": "Nice."}]
+        main.ask_gemini("Which fits better?", history=history, images=[self.B])
+        contents = mock_client.models.generate_content.call_args.kwargs["contents"]
+        assert contents[0] == {"role": "user", "parts": [
+            {"inline_data": {"mime_type": "image/jpeg", "data": self.A[0]}}, {"text": "[Photo] front"}]}
+        assert contents[1] == {"role": "model", "parts": [{"text": "Nice."}]}
+        assert contents[2]["parts"][0] == {"inline_data": {"mime_type": "image/jpeg", "data": self.B[0]}}
+
+    @patch("main.ask_gemini", return_value="The first one.")
+    def test_text_question_about_earlier_photos(self, mock_llm):
+        """The tester's case: photos sent one at a time, then a typed question."""
+        import base64
+        ctx = self._ctx({"role": "user", "content": "[Photo]", "images": 1}, {"role": "assistant", "content": "a"},
+                        {"role": "user", "content": "[Photo]", "images": 1}, {"role": "assistant", "content": "b"})
+        r = client.post("/v1/text", json={"text": "Which fits better?", "api_key": VALID_KEY, "context": ctx,
+                                          "history_images": [base64.b64encode(self.A[0]).decode(),
+                                                             base64.b64encode(self.B[0]).decode()]})
+        assert r.status_code == 200
+        history = mock_llm.call_args.kwargs["history"]
+        assert history[0]["images"] == [self.A] and history[2]["images"] == [self.B]
+
+    @pytest.mark.parametrize("bad", ["not base64!!", ""])
+    @patch("main.ask_gemini")
+    def test_text_rejects_bad_history_photo(self, mock_llm, bad):
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY, "history_images": [bad]})
+        assert r.status_code == 400
+        mock_llm.assert_not_called()
+
+    @patch("main.ask_gemini")
+    def test_text_rejects_too_many_history_photos(self, mock_llm):
+        import base64
+        import main
+        r = client.post("/v1/text", json={"text": "Hi", "api_key": VALID_KEY,
+                                          "history_images": [base64.b64encode(b"x").decode()] * (main.MAX_HISTORY_IMAGES + 1)})
+        assert r.status_code == 400
+        mock_llm.assert_not_called()
+
+    @patch("main.ask_gemini", return_value="ok")
+    def test_image_message_with_earlier_photos(self, mock_llm):
+        ctx = self._ctx({"role": "user", "content": "[Photo] front", "images": 1}, {"role": "assistant", "content": "a"})
+        r = client.post("/v1/image",
+                        files=[("file", ("now.jpg", self.B[0], "image/jpeg")),
+                               ("history_image", ("earlier1.jpg", self.A[0], "image/jpeg"))],
+                        data={"api_key": VALID_KEY, "context": ctx})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["images"] == [self.B]
+        assert mock_llm.call_args.kwargs["history"][0]["images"] == [self.A]
+
+    @patch("main.ask_gemini")
+    def test_image_rejects_too_many_history_photos(self, mock_llm):
+        import main
+        files = [("file", ("now.jpg", self.B[0], "image/jpeg"))]
+        files += [("history_image", (f"e{i}.jpg", self.A[0], "image/jpeg")) for i in range(main.MAX_HISTORY_IMAGES + 1)]
+        r = client.post("/v1/image", files=files, data={"api_key": VALID_KEY})
+        assert r.status_code == 400
+        mock_llm.assert_not_called()
+
+    @patch("main.synthesize_speech", return_value=b"\xff\xfb\x90\x00" * 100)
+    @patch("main.ask_gemini", return_value="The first.")
+    @patch("main.transcribe", return_value="Which fits better?")
+    @patch("main.transcode_to_wav", return_value=b"RIFF" + b"\x00" * 100)
+    def test_voice_question_about_earlier_photos(self, _t, _s, mock_llm, _tts):
+        ctx = self._ctx({"role": "user", "content": "[Photo]", "images": 1}, {"role": "assistant", "content": "a"})
+        r = client.post("/v1/chat",
+                        files=[("file", ("a.m4a", FAKE_AUDIO, "audio/mp4")),
+                               ("history_image", ("earlier1.jpg", self.A[0], "image/jpeg"))],
+                        data={"api_key": VALID_KEY, "context": ctx})
+        assert r.status_code == 200
+        assert mock_llm.call_args.kwargs["history"][0]["images"] == [self.A]
+        assert mock_llm.call_args.kwargs["images"] == []
+
+    def test_history_photo_limit_matches_app(self):
+        import re
+        import main
+        swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
+        assert int(re.search(r"static let maxHistoryPhotos = (\d+)", swift).group(1)) == main.MAX_HISTORY_IMAGES

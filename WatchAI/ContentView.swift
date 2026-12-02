@@ -14,8 +14,25 @@ enum AppState {
 /// A question waiting for the one ahead of it to be answered.
 struct PendingSend: Identifiable {
     let id = UUID()
+    /// May be empty when photos are sent on their own.
     let text: String
-    let image: UIImage?
+    let images: [UIImage]
+}
+
+/// A photo waiting in the composer. Its own id keeps removal and animation
+/// tied to the right tile however the list changes.
+struct PhotoAttachment: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+/// The message now being answered, kept whole so it can go back into the
+/// composer if the user stops it or it fails.
+struct InFlightMessage {
+    /// Its bubble, for typed messages (a spoken one has none until answered).
+    var bubbleID: UUID?
+    var text: String
+    var images: [UIImage]
 }
 
 struct ChatMessage: Identifiable {
@@ -23,7 +40,8 @@ struct ChatMessage: Identifiable {
     let role: String // "user" or "assistant"
     let text: String
     var audioURL: URL? = nil
-    var image: UIImage? = nil
+    /// Thumbnails, not the uploaded photos: a conversation can hold many.
+    var images: [UIImage] = []
     /// When the question was asked, or when the answer arrived.
     var date = Date()
     /// Answers only: seconds from sending the question to the answer arriving.
@@ -42,13 +60,18 @@ struct ContentView: View {
 
     @State private var appState: AppState = .idle
     @State private var triggerStopHaptic = false
-    @State private var conversationHistory: [(question: String, answer: String)] = []
+    @State private var conversationHistory: [ChatTurn] = []
     @State private var chatMessages: [ChatMessage] = []
     @State private var textInput = ""
     @State private var errorMessage: String?
     @State private var playingMessageID: UUID?
-    @State private var photosPickerItem: PhotosPickerItem?
-    @State private var attachedImage: UIImage?
+    @State private var photosPickerItems: [PhotosPickerItem] = []
+    /// Photos to go with the next message, in the order they were added.
+    @State private var attachments: [PhotoAttachment] = []
+    /// Photos picked from the library that are still loading (iCloud ones
+    /// can take a while). Sending waits for them.
+    @State private var loadingPhotos = 0
+    @State private var inFlight: InFlightMessage?
     @State private var showPhotoLibrary = false
     @State private var showCamera = false
     /// Questions sent while another is being answered; sent in order, each
@@ -61,6 +84,8 @@ struct ContentView: View {
     /// When the request now in flight was sent, for the live "Thinking" timer.
     @State private var requestStartedAt = Date()
     @Environment(\.scenePhase) private var scenePhase
+
+    private var attachedImages: [UIImage] { attachments.map(\.image) }
 
     private var isConfigured: Bool {
         let hasServer = !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -153,6 +178,15 @@ struct ContentView: View {
             if ProcessInfo.processInfo.arguments.contains("-seedSampleChat"), chatMessages.isEmpty {
                 chatMessages = ChatMessage.samples
             }
+            // `-seedThinking` shows an answer in progress (nothing is sent).
+            if ProcessInfo.processInfo.arguments.contains("-seedThinking") {
+                requestStartedAt = Date().addingTimeInterval(-37)
+                isRequestInFlight = true
+            }
+            // `-seedAttachments` fills the composer with sample photos.
+            if ProcessInfo.processInfo.arguments.contains("-seedAttachments"), attachments.isEmpty {
+                attachments = [.systemRed, .systemGreen, .systemBlue].map { PhotoAttachment(image: ChatMessage.swatch($0)) }
+            }
             #endif
         }
         .onChange(of: serverURL) { _, _ in
@@ -192,22 +226,42 @@ struct ContentView: View {
                 playingMessageID = nil
             }
         }
-        .photosPicker(isPresented: $showPhotoLibrary, selection: $photosPickerItem, matching: .images)
+        .photosPicker(isPresented: $showPhotoLibrary, selection: $photosPickerItems,
+                      maxSelectionCount: max(1, remainingPhotoSlots),
+                      selectionBehavior: .ordered, matching: .images)
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { image in attach(image) }
                 .ignoresSafeArea()
         }
-        .onChange(of: photosPickerItem) { _, item in
-            guard let item else { return }
-            item.loadTransferable(type: Data.self) { result in
-                DispatchQueue.main.async {
-                    photosPickerItem = nil
-                    if case .success(let data?) = result, let image = UIImage(data: data) {
-                        attach(image)
-                    } else {
-                        errorMessage = "Could not load photo"
+        .onChange(of: photosPickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            photosPickerItems = []
+            loadPickedPhotos(items)
+        }
+    }
+
+    /// Loads all the picked photos at once, then adds them in the order they
+    /// were picked. Until then they hold their slots and sending waits, so a
+    /// slow iCloud photo can't miss the message it was picked for.
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) {
+        loadingPhotos += items.count
+        Task { @MainActor in
+            let loaded = await withTaskGroup(of: (Int, UIImage?).self) { group in
+                for (index, item) in items.enumerated() {
+                    group.addTask {
+                        let data = try? await item.loadTransferable(type: Data.self)
+                        return (index, data.flatMap(UIImage.init(data:)))
                     }
                 }
+                var images = [UIImage?](repeating: nil, count: items.count)
+                for await (index, image) in group { images[index] = image }
+                return images
+            }
+            loadingPhotos -= items.count
+            loaded.compactMap { $0 }.forEach(attach)
+            let failed = loaded.filter { $0 == nil }.count
+            if failed > 0 {
+                errorMessage = failed == 1 ? "Could not load a photo" : "Could not load \(failed) photos"
             }
         }
     }
@@ -313,32 +367,54 @@ struct ContentView: View {
             if appState == .recording {
                 recordingBar
             } else {
-                if let attachedImage {
-                    attachmentPreview(attachedImage)
+                if !attachments.isEmpty || loadingPhotos > 0 {
+                    attachmentPreview
                 }
                 textInputBar
             }
         }
     }
 
-    private func attachmentPreview(_ image: UIImage) -> some View {
-        HStack(spacing: 10) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            Text("Type or speak a question about this photo")
-                .font(.caption)
-                .foregroundColor(.secondary)
-            Spacer()
-            Button(action: { attachedImage = nil }) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundColor(.secondary)
+    /// The photos waiting to be sent, each with its own remove button, as in
+    /// other chat apps' composers.
+    private var attachmentPreview: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(attachments.enumerated()), id: \.element.id) { index, attachment in
+                    Image(uiImage: attachment.image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .accessibilityLabel("Photo \(index + 1) of \(attachments.count)")
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                attachments.removeAll { $0.id == attachment.id }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.white, .black.opacity(0.6))
+                                    .font(.system(size: 18))
+                            }
+                            .offset(x: 6, y: -6)
+                            .accessibilityLabel("Remove photo \(index + 1)")
+                        }
+                }
+                ForEach(0..<loadingPhotos, id: \.self) { _ in
+                    ProgressView()
+                        .frame(width: 56, height: 56)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.systemGray6)))
+                        .accessibilityLabel("Loading photo")
+                }
+                if remainingPhotoSlots == 0 {
+                    Text("\(NetworkManager.maxPhotosPerMessage) photos max")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
     }
 
     private var recordingBar: some View {
@@ -347,9 +423,9 @@ struct ContentView: View {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 10, height: 10)
-                Text(attachedImage == nil
+                Text(attachedImages.isEmpty
                      ? "Listening... tap Submit when done"
-                     : "Listening (with your photo)... tap Submit when done")
+                     : "Listening (with your \(attachedImages.count == 1 ? "photo" : "photos"))... tap Submit when done")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
@@ -393,7 +469,7 @@ struct ContentView: View {
             attachMenu
 
             PastableTextField(
-                placeholder: attachedImage == nil ? "Ask anything" : "Ask about this photo",
+                placeholder: attachedImages.isEmpty ? "Ask anything" : "Add a message (optional)",
                 text: $textInput,
                 onSubmit: sendTextMessage,
                 onPasteImage: { attach($0) }
@@ -406,34 +482,37 @@ struct ContentView: View {
                         .foregroundColor(.blue)
                 }
             }
-            // With a photo attached and nothing typed, offer both: send asks
-            // "What's in this photo?", the mic asks a spoken question about it.
+            // With photos attached and nothing typed, offer both: send sends
+            // the photos on their own, the mic asks a spoken question about them.
             if textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button(action: startRecording) {
                     Image(systemName: "mic.circle.fill")
                         .font(.system(size: 36))
-                        .foregroundColor(canRecord ? .blue : .gray)
+                        .foregroundColor(canRecord && loadingPhotos == 0 ? .blue : .gray)
                 }
-                .disabled(!canRecord)
+                .disabled(!canRecord || loadingPhotos > 0)
             }
         }
     }
 
     private var attachMenu: some View {
         Menu {
-            if CameraPicker.isAvailable {
-                Button { showCamera = true } label: {
-                    Label("Take Photo", systemImage: "camera")
+            Group {
+                if CameraPicker.isAvailable {
+                    Button { showCamera = true } label: {
+                        Label("Take Photo", systemImage: "camera")
+                    }
+                }
+                Button { showPhotoLibrary = true } label: {
+                    Label("Choose from Library", systemImage: "photo.on.rectangle")
+                }
+                Button(action: pastePhoto) {
+                    Label("Paste Photo", systemImage: "doc.on.clipboard")
                 }
             }
-            Button { showPhotoLibrary = true } label: {
-                Label("Choose from Library", systemImage: "photo.on.rectangle")
-            }
-            Button(action: pastePhoto) {
-                Label("Paste Photo", systemImage: "doc.on.clipboard")
-            }
+            .disabled(remainingPhotoSlots == 0)
         } label: {
-            Image(systemName: attachedImage == nil ? "camera.circle" : "camera.circle.fill")
+            Image(systemName: attachedImages.isEmpty ? "camera.circle" : "camera.circle.fill")
                 .font(.system(size: 30))
                 .foregroundColor(.blue)
         }
@@ -451,17 +530,25 @@ struct ContentView: View {
         }
     }
 
+    private var remainingPhotoSlots: Int {
+        max(0, NetworkManager.maxPhotosPerMessage - attachments.count - loadingPhotos)
+    }
+
     /// Stores the photo already downscaled: a full camera frame is ~48 MB
-    /// decoded, and every chat bubble keeps its image.
+    /// decoded, and every chat bubble keeps its images.
     private func attach(_ image: UIImage) {
-        attachedImage = downscaled(image)
+        guard remainingPhotoSlots > 0 else {
+            errorMessage = "Up to \(NetworkManager.maxPhotosPerMessage) photos per message"
+            return
+        }
+        attachments.append(PhotoAttachment(image: downscaled(image)))
     }
 
     /// Typing and sending stay available while an answer is on its way; the
     /// new question is queued behind it.
     private var canSendText: Bool {
-        (!textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil)
-            && appState != .recording
+        (!textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+            && appState != .recording && loadingPhotos == 0
     }
 
     // MARK: - Chat bubble
@@ -471,23 +558,22 @@ struct ContentView: View {
             if message.role == "user" { Spacer(minLength: 60) }
 
             VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 4) {
-                if let image = message.image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 220, maxHeight: 220)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                if !message.images.isEmpty {
+                    photoStack(message.images, size: 220)
                 }
-                Text(message.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16)
-                            .fill(message.role == "user" ? Color.blue : Color(.systemGray5))
-                    )
-                    .foregroundColor(message.role == "user" ? .white : .primary)
+                // Photos can be sent without a message.
+                if !message.text.isEmpty {
+                    Text(message.text)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16)
+                                .fill(message.role == "user" ? Color.blue : Color(.systemGray5))
+                        )
+                        .foregroundColor(message.role == "user" ? .white : .primary)
+                }
 
                 if message.role == "assistant" {
                     answerFooter(message)
@@ -498,6 +584,36 @@ struct ContentView: View {
         }
         .padding(.horizontal, 16)
         .id(message.id)
+    }
+
+    /// One photo at full bubble width; several as a two-column grid of
+    /// square crops, the way Messages shows a batch.
+    @ViewBuilder
+    private func photoStack(_ images: [UIImage], size: CGFloat) -> some View {
+        if images.count == 1, let image = images.first {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                // Clip before the frame, so the corners follow the photo,
+                // not the square it is fitted into.
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                // Photos are only ever the user's, so they sit on the right.
+                .frame(maxWidth: size, maxHeight: size, alignment: .trailing)
+                .accessibilityLabel("Photo")
+        } else {
+            let side = (size - 4) / 2
+            LazyVGrid(columns: [GridItem(.fixed(side), spacing: 4), GridItem(.fixed(side), spacing: 4)], spacing: 4) {
+                ForEach(Array(images.enumerated()), id: \.offset) { index, image in
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: side, height: side)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("Photo \(index + 1) of \(images.count)")
+                }
+            }
+            .frame(width: size)
+        }
     }
 
     /// Play (latest spoken answer only), then the answer's time and how long
@@ -544,19 +660,17 @@ struct ContentView: View {
         HStack {
             Spacer(minLength: 60)
             VStack(alignment: .trailing, spacing: 4) {
-                if let image = item.image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 120, maxHeight: 120)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                if !item.images.isEmpty {
+                    photoStack(item.images, size: 120)
                 }
-                Text(item.text)
-                    .font(.body)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 16).fill(Color.blue))
-                    .foregroundColor(.white)
+                if !item.text.isEmpty {
+                    Text(item.text)
+                        .font(.body)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 16).fill(Color.blue))
+                        .foregroundColor(.white)
+                }
                 Text("Queued")
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -589,7 +703,14 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 16)
                     .fill(Color(.systemGray5))
             )
-            Spacer(minLength: 60)
+            // A slow model at high effort can take minutes; Stop gives the
+            // conversation back (and the message, to resend some other way).
+            Button(action: stopAnswer) {
+                Label("Stop", systemImage: "stop.circle.fill")
+                    .font(.subheadline)
+            }
+            .accessibilityHint("Stops waiting and puts your message back in the text box")
+            Spacer(minLength: 20)
         }
         .padding(.horizontal, 16)
         .id("loading")
@@ -641,18 +762,16 @@ struct ContentView: View {
             return
         }
 
-        // A photo attached before speaking goes with the spoken question.
-        let photo = attachedImage
-        var jpegData: Data?
-        if let photo {
-            guard let data = jpegForUpload(photo) else {
-                errorMessage = "Could not read photo"
-                appState = .error
-                return
-            }
-            jpegData = data
-            attachedImage = nil
+        // Photos attached before speaking go with the spoken question.
+        let photos = attachedImages
+        let jpegs = photos.compactMap(jpegForUpload)
+        guard jpegs.count == photos.count else {
+            errorMessage = "Could not read photo"
+            appState = .error
+            return
         }
+        attachments = []
+        inFlight = InFlightMessage(bubbleID: nil, text: "", images: photos)
 
         appState = .idle
         isRequestInFlight = true
@@ -661,28 +780,28 @@ struct ContentView: View {
         triggerStopHaptic.toggle()
 
         let request = nextRequestID()
-        network.uploadRecording(fileURL: fileURL, imageData: jpegData, history: conversationHistory) { result in
+        network.uploadRecording(fileURL: fileURL, imagesData: jpegs, history: conversationHistory) { result in
             guard request == requestID else { return }
             switch result {
             case .success(let response):
                 let q = response.questionText
                 let a = response.text
-                if !q.isEmpty || photo != nil {
-                    chatMessages.append(ChatMessage(role: "user", text: q.isEmpty ? "(photo)" : q, image: photo,
-                                                    date: askedAt))
+                if !q.isEmpty || !photos.isEmpty {
+                    chatMessages.append(ChatMessage(role: "user", text: q, images: photos.map(thumbnail), date: askedAt))
                 }
                 if !a.isEmpty {
                     chatMessages.append(ChatMessage(role: "assistant", text: a, audioURL: response.audioURL,
                                                     responseTime: Date().timeIntervalSince(askedAt)))
-                    appendHistory(question: photo == nil ? q : "[Photo] \(q)", answer: a)
+                    appendHistory(ChatTurn(question: historyQuestion(q, photoCount: photos.count), answer: a,
+                                           photos: historyPhotos(photos)))
                 }
                 playingMessageID = chatMessages.last?.id
                 appState = .playing
                 player.play(url: response.audioURL)
                 finishRequest()
             case .failure(let error):
-                // Keep the photo so the user can just try again.
-                if let photo, attachedImage == nil { attachedImage = photo }
+                // Keep the photos so the user can just try again.
+                restoreUnanswered()
                 errorMessage = error.localizedDescription
                 finishRequest()
             }
@@ -697,6 +816,7 @@ struct ContentView: View {
     /// Starts the next queued question, if any. Leaves `appState` (audio)
     /// alone, and leaves any error from the request that just ended on screen.
     private func finishRequest() {
+        inFlight = nil
         if !pendingSends.isEmpty {
             send(pendingSends.removeFirst())
         } else {
@@ -708,22 +828,70 @@ struct ContentView: View {
     /// size and cost; the server enforces its own cap too.
     private let maxHistoryTurns = 10
 
-    private func appendHistory(question: String, answer: String) {
-        conversationHistory.append((question: question, answer: answer))
+    private func appendHistory(_ turn: ChatTurn) {
+        conversationHistory.append(turn)
         if conversationHistory.count > maxHistoryTurns {
             conversationHistory.removeFirst(conversationHistory.count - maxHistoryTurns)
         }
     }
 
+    /// How a message with photos appears in the text-only history sent with
+    /// later questions ("[2 photos] Which fits better?"). The photos
+    /// themselves aren't resent; the answer carries what was in them forward.
+    private func historyQuestion(_ text: String, photoCount: Int) -> String {
+        guard photoCount > 0 else { return text }
+        let tag = photoCount == 1 ? "[Photo]" : "[\(photoCount) photos]"
+        return text.isEmpty ? tag : "\(tag) \(text)"
+    }
+
+    /// Small copies of a message's photos kept with the history, so later
+    /// questions can still see them (the most recent are resent).
+    private func historyPhotos(_ images: [UIImage]) -> [Data] {
+        images.compactMap { downscaled($0, maxDimension: 768).jpegData(compressionQuality: 0.6) }
+    }
+
+    /// Bubble-sized copy: 220pt at 3x.
+    private func thumbnail(_ image: UIImage) -> UIImage {
+        downscaled(image, maxDimension: 660)
+    }
+
+    /// Stops waiting for the current answer. The request's reply is dropped
+    /// when it comes (the server still finishes it), and the next queued
+    /// message goes.
+    private func stopAnswer() {
+        guard isRequestInFlight else { return }
+        requestID += 1
+        restoreUnanswered()
+        finishRequest()
+    }
+
+    /// Puts a message that got no answer (stopped or failed) back in the
+    /// composer, so it can be resent as is or after picking a faster model,
+    /// and takes its bubble out so resending doesn't show it twice. If the
+    /// user has already started typing something else, the bubble stays and
+    /// the composer is left alone.
+    private func restoreUnanswered() {
+        guard let message = inFlight else { return }
+        guard textInput.isEmpty, attachments.isEmpty, loadingPhotos == 0 else { return }
+        if let id = message.bubbleID {
+            chatMessages.removeAll { $0.id == id }
+        }
+        textInput = message.text
+        attachments = message.images.map { PhotoAttachment(image: $0) }
+    }
+
     private func sendTextMessage() {
         let text = textInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let image = attachedImage
-        guard !text.isEmpty || image != nil, appState != .recording else { return }
+        let images = attachedImages
+        guard !text.isEmpty || !images.isEmpty, appState != .recording else { return }
 
         textInput = ""
-        attachedImage = nil
+        attachments = []
         errorMessage = nil
-        let item = PendingSend(text: image != nil && text.isEmpty ? "What's in this photo?" : text, image: image)
+        // Photos with no text go as they are: the server (or BYOK) answers
+        // them in the context of the conversation rather than being told to
+        // describe them.
+        let item = PendingSend(text: text, images: images)
 
         if isRequestInFlight {
             pendingSends.append(item)
@@ -734,7 +902,9 @@ struct ContentView: View {
 
     private func send(_ item: PendingSend) {
         let askedAt = Date()
-        chatMessages.append(ChatMessage(role: "user", text: item.text, image: item.image, date: askedAt))
+        let bubble = ChatMessage(role: "user", text: item.text, images: item.images.map(thumbnail), date: askedAt)
+        chatMessages.append(bubble)
+        inFlight = InFlightMessage(bubbleID: bubble.id, text: item.text, images: item.images)
         isRequestInFlight = true
         requestStartedAt = askedAt
         let request = nextRequestID()
@@ -745,20 +915,21 @@ struct ContentView: View {
             case .success(let response):
                 chatMessages.append(ChatMessage(role: "assistant", text: response,
                                                 responseTime: Date().timeIntervalSince(askedAt)))
-                // The photo itself isn't resent with later turns; the answer
-                // text carries the context forward.
-                appendHistory(question: item.image == nil ? item.text : "[Photo] \(item.text)", answer: response)
+                appendHistory(ChatTurn(question: historyQuestion(item.text, photoCount: item.images.count),
+                                       answer: response, photos: historyPhotos(item.images)))
             case .failure(let error):
+                restoreUnanswered()
                 errorMessage = error.localizedDescription
             }
             finishRequest()
         }
 
-        if let image = item.image {
-            guard let jpegData = jpegForUpload(image) else {
+        if !item.images.isEmpty {
+            let jpegs = item.images.compactMap(jpegForUpload)
+            guard jpegs.count == item.images.count else {
                 handle(.failure(PhotoError.unreadable)); return
             }
-            network.sendImage(imageData: jpegData, text: item.text, history: conversationHistory, completion: handle)
+            network.sendImages(imagesData: jpegs, text: item.text, history: conversationHistory, completion: handle)
         } else {
             network.sendText(text: item.text, history: conversationHistory, completion: handle)
         }
@@ -820,7 +991,8 @@ struct ContentView: View {
         chatMessages = []
         conversationHistory = []
         textInput = ""
-        attachedImage = nil
+        attachments = []
+        inFlight = nil
         errorMessage = nil
         playingMessageID = nil
         appState = .idle
@@ -841,6 +1013,14 @@ struct ContentView: View {
 
 #if DEBUG
 extension ChatMessage {
+    /// A solid-colour stand-in photo for previews.
+    static func swatch(_ color: UIColor) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: 300, height: 400)).image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+        }
+    }
+
     /// Launch with `-seedSampleChat` to see a populated conversation without a server.
     static var samples: [ChatMessage] {
         let now = Date()
@@ -856,6 +1036,13 @@ extension ChatMessage {
             ChatMessage(role: "user", text: "Does chilling them first help?", date: ago(38)),
             ChatMessage(role: "assistant", text: "Yes. Cold slows the enzyme, so less gas is released while you cut.",
                         date: ago(37.8), responseTime: 12.6),
+            ChatMessage(role: "user", text: "Which of these shirts fits better?",
+                        images: [swatch(.systemOrange), swatch(.systemTeal), swatch(.systemPurple)], date: ago(5)),
+            ChatMessage(role: "assistant", text: "The second one: the shoulders sit right and it isn't pulling across the chest.",
+                        date: ago(4.9), responseTime: 41.2),
+            ChatMessage(role: "user", text: "", images: [swatch(.systemPink)], date: ago(4)),
+            ChatMessage(role: "assistant", text: "That's the back of the same shirt; the fit holds up there too.",
+                        date: ago(3.9), responseTime: 8.3),
         ]
     }
 }

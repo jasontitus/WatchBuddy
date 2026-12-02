@@ -62,7 +62,7 @@ enum AIEffort: String, CaseIterable, Identifiable {
         switch self {
         case .low: return "Quickest answers"
         case .medium: return "Thinks it through"
-        case .high: return "Thinks hardest; can take a minute"
+        case .high: return "Thinks hardest; can take a few minutes"
         }
     }
 
@@ -80,9 +80,9 @@ enum AIEffort: String, CaseIterable, Identifiable {
     /// test_main.py checks this against the server's timeouts.
     var requestTimeout: TimeInterval {
         switch self {
-        case .low: return 60
-        case .medium: return 120
-        case .high: return 180
+        case .low: return 80
+        case .medium: return 155
+        case .high: return 275
         }
     }
 }

@@ -27,7 +27,7 @@ final class NetworkManager: NSObject, ObservableObject {
     }()
 
     /// For medium/high effort answers, which can legitimately take up to
-    /// `AIEffort.requestTimeout` (180s): the session's resource timeout caps
+    /// `AIEffort.requestTimeout` (275s): the session's resource timeout caps
     /// the whole task, so the 120s session above would cut them off. Kept
     /// separate so an offline device still gives up on ordinary requests
     /// after 120s.
@@ -40,8 +40,68 @@ final class NetworkManager: NSObject, ObservableObject {
         return URLSession(configuration: config)
     }()
 
+    /// A request's own `timeoutInterval` overrides the session's 60s idle
+    /// timeout (checked: a 90s request survives a 75s wait in a 60s session),
+    /// but not the session's resource timeout, so anything that may run past
+    /// 90s goes to the long session.
     private func session(for request: URLRequest) -> URLSession {
-        request.timeoutInterval > 60 ? longURLSession : urlSession
+        request.timeoutInterval > 90 ? longURLSession : urlSession
+    }
+
+    /// Photos per message; the server's MAX_IMAGES (tested).
+    static let maxPhotosPerMessage = 5
+    /// Earlier photos resent with the history, most recent first; the
+    /// server's MAX_HISTORY_IMAGES (tested).
+    static let maxHistoryPhotos = 5
+
+    /// Earlier turns as `context` messages, plus the most recent of their
+    /// photos (up to maxHistoryPhotos) in message order. A user message that
+    /// has photos here says how many with "images" (server: parse_history).
+    private struct HistoryPayload {
+        let messages: [[String: Any]]
+        let photos: [Data]
+
+        var contextJSON: String? {
+            guard !messages.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: messages) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+
+        /// The same history as Gemini `contents`, for BYOK.
+        var geminiContents: [[String: Any]] {
+            var remaining = photos[...]
+            return messages.map { message in
+                let count = message["images"] as? Int ?? 0
+                var parts: [[String: Any]] = remaining.prefix(count).map {
+                    ["inline_data": ["mime_type": "image/jpeg", "data": $0.base64EncodedString()]]
+                }
+                remaining = remaining.dropFirst(count)
+                parts.append(["text": message["content"] as? String ?? ""])
+                return ["role": (message["role"] as? String) == "assistant" ? "model" : "user", "parts": parts]
+            }
+        }
+    }
+
+    private static func historyPayload(_ history: [ChatTurn]) -> HistoryPayload {
+        // Spend the photo budget from the newest turn backwards.
+        var budget = maxHistoryPhotos
+        var keep = [Int](repeating: 0, count: history.count)
+        for index in history.indices.reversed() where budget > 0 {
+            keep[index] = min(history[index].photos.count, budget)
+            budget -= keep[index]
+        }
+        var messages: [[String: Any]] = []
+        var photos: [Data] = []
+        for (index, turn) in history.enumerated() {
+            var question: [String: Any] = ["role": "user", "content": turn.question]
+            if keep[index] > 0 {
+                question["images"] = keep[index]
+                photos += turn.photos.suffix(keep[index])
+            }
+            messages.append(question)
+            messages.append(["role": "assistant", "content": turn.answer])
+        }
+        return HistoryPayload(messages: messages, photos: photos)
     }
 
     /// Extra attempts after the first one for a transient failure.
@@ -118,6 +178,14 @@ final class NetworkManager: NSObject, ObservableObject {
         var geminiGenerationConfig: [String: Any] {
             ["thinkingConfig": ["thinkingBudget": effort.thinkingBudget]]
         }
+    }
+
+    /// Stands in for the message when photos are sent with no text (the
+    /// server's PHOTO_ONLY_PROMPT, tested): a photo sent on its own often
+    /// continues the conversation, so don't just ask what's in it.
+    static func photoOnlyPrompt(count: Int) -> String {
+        let photos = count == 1 ? "a photo" : "\(count) photos"
+        return "(The user sent \(photos) with no message. Respond in the context of the conversation so far: if they continue something already being discussed, answer with them in mind. With no such context, briefly say what you see and what stands out. Don't mention that there was no message.)"
     }
 
     private static func systemPrompt(voice: Bool) -> String {
@@ -393,9 +461,9 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Public API
 
-    /// Voice question, optionally about a photo (JPEG data, already
-    /// downscaled by the caller).
-    func uploadRecording(fileURL: URL, imageData: Data? = nil, history: [(question: String, answer: String)] = [], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    /// Voice question, optionally about photos (JPEG data, already
+    /// downscaled by the caller, in order).
+    func uploadRecording(fileURL: URL, imagesData: [Data] = [], history: [ChatTurn] = [], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         let key = apiKey
         guard !key.isEmpty else {
             completion(.failure(NetworkError.noAPIKey)); return
@@ -403,18 +471,18 @@ final class NetworkManager: NSObject, ObservableObject {
 
         resolveMode(key: key, onFailure: { completion(.failure($0)) }) {
             if self.isTrustedKey {
-                self.fullPipeline(fileURL: fileURL, imageData: imageData, history: history, completion: completion)
-            } else if imageData != nil && self.aiProvider != "gemini" {
+                self.fullPipeline(fileURL: fileURL, imagesData: imagesData, history: history, completion: completion)
+            } else if !imagesData.isEmpty && self.aiProvider != "gemini" {
                 DispatchQueue.main.async {
                     completion(.failure(NetworkError.llmError(detail: "Photo questions need the Gemini provider (see Settings)")))
                 }
             } else {
-                self.splitPipeline(fileURL: fileURL, imageData: imageData, apiKey: key, history: history, completion: completion)
+                self.splitPipeline(fileURL: fileURL, imagesData: imagesData, apiKey: key, history: history, completion: completion)
             }
         }
     }
 
-    func sendText(text: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
+    func sendText(text: String, history: [ChatTurn] = [], completion: @escaping (Result<String, Error>) -> Void) {
         let key = apiKey
         guard !key.isEmpty else {
             completion(.failure(NetworkError.noAPIKey)); return
@@ -429,10 +497,10 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    /// Sends a photo (JPEG data, already downscaled by the caller) plus a
-    /// question. Trusted mode goes through the server; BYOK only works with
-    /// Gemini — the other providers' vision APIs aren't wired up.
-    func sendImage(imageData: Data, text: String, history: [(question: String, answer: String)] = [], completion: @escaping (Result<String, Error>) -> Void) {
+    /// Sends photos (JPEG data, already downscaled by the caller, in order)
+    /// plus optional text. Trusted mode goes through the server; BYOK only
+    /// works with Gemini — the other providers' vision APIs aren't wired up.
+    func sendImages(imagesData: [Data], text: String, history: [ChatTurn] = [], completion: @escaping (Result<String, Error>) -> Void) {
         let key = apiKey
         guard !key.isEmpty else {
             completion(.failure(NetworkError.noAPIKey)); return
@@ -440,10 +508,10 @@ final class NetworkManager: NSObject, ObservableObject {
 
         resolveMode(key: key, onFailure: { completion(.failure($0)) }) {
             if self.isTrustedKey {
-                self.imagePipeline(imageData: imageData, text: text, history: history, completion: completion)
+                self.imagePipeline(imagesData: imagesData, text: text, history: history, completion: completion)
             } else if self.aiProvider == "gemini" {
                 self.withContentRetry({ cb in
-                    self.callGeminiImage(imageData: imageData, text: text, apiKey: key, history: history, voice: false, completion: cb)
+                    self.callGeminiImage(imagesData: imagesData, text: text, apiKey: key, history: history, voice: false, completion: cb)
                 }, completion: completion)
             } else {
                 DispatchQueue.main.async {
@@ -455,7 +523,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Text pipeline (trusted, server LLM)
 
-    private func textPipeline(text: String, history: [(question: String, answer: String)], completion: @escaping (Result<String, Error>) -> Void) {
+    private func textPipeline(text: String, history: [ChatTurn], completion: @escaping (Result<String, Error>) -> Void) {
         guard let endpoint = URL(string: "\(serverURL)/v1/text") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -466,19 +534,15 @@ final class NetworkManager: NSObject, ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = choice.effort.requestTimeout
 
-        var body: [String: String] = ["text": text, "api_key": apiKey,
-                                      "model": choice.model.rawValue, "effort": choice.effort.rawValue]
+        var body: [String: Any] = ["text": text, "api_key": apiKey,
+                                   "model": choice.model.rawValue, "effort": choice.effort.rawValue]
 
-        if !history.isEmpty {
-            var contextMessages: [[String: String]] = []
-            for turn in history {
-                contextMessages.append(["role": "user", "content": turn.question])
-                contextMessages.append(["role": "assistant", "content": turn.answer])
-            }
-            if let contextData = try? JSONSerialization.data(withJSONObject: contextMessages),
-               let contextString = String(data: contextData, encoding: .utf8) {
-                body["context"] = contextString
-            }
+        let past = NetworkManager.historyPayload(history)
+        if let context = past.contextJSON {
+            body["context"] = context
+        }
+        if !past.photos.isEmpty {
+            body["history_images"] = past.photos.map { $0.base64EncodedString() }
         }
 
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -504,7 +568,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Image pipeline (trusted, server LLM)
 
-    private func imagePipeline(imageData: Data, text: String, history: [(question: String, answer: String)], completion: @escaping (Result<String, Error>) -> Void) {
+    private func imagePipeline(imagesData: [Data], text: String, history: [ChatTurn], completion: @escaping (Result<String, Error>) -> Void) {
         guard let endpoint = URL(string: "\(serverURL)/v1/image") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -522,19 +586,17 @@ final class NetworkManager: NSObject, ObservableObject {
         body.appendFormField(boundary: boundary, name: "model", value: choice.model.rawValue)
         body.appendFormField(boundary: boundary, name: "effort", value: choice.effort.rawValue)
 
-        if !history.isEmpty {
-            var contextMessages: [[String: String]] = []
-            for turn in history {
-                contextMessages.append(["role": "user", "content": turn.question])
-                contextMessages.append(["role": "assistant", "content": turn.answer])
-            }
-            if let contextData = try? JSONSerialization.data(withJSONObject: contextMessages),
-               let contextString = String(data: contextData, encoding: .utf8) {
-                body.appendFormField(boundary: boundary, name: "context", value: contextString)
-            }
+        let past = NetworkManager.historyPayload(history)
+        if let context = past.contextJSON {
+            body.appendFormField(boundary: boundary, name: "context", value: context)
+        }
+        for (index, photo) in past.photos.enumerated() {
+            body.appendFormFile(boundary: boundary, name: "history_image", filename: "earlier\(index + 1).jpg", contentType: "image/jpeg", data: photo)
         }
 
-        body.appendFormFile(boundary: boundary, name: "file", filename: "photo.jpg", contentType: "image/jpeg", data: imageData)
+        for (index, imageData) in imagesData.enumerated() {
+            body.appendFormFile(boundary: boundary, name: "file", filename: "photo\(index + 1).jpg", contentType: "image/jpeg", data: imageData)
+        }
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
 
         perform(request, body: body) { result in
@@ -558,7 +620,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Path 1: Full pipeline (trusted)
 
-    private func fullPipeline(fileURL: URL, imageData: Data?, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    private func fullPipeline(fileURL: URL, imagesData: [Data], history: [ChatTurn], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         guard let endpoint = URL(string: "\(serverURL)/v1/chat") else {
             completion(.failure(NetworkError.invalidURL))
             return
@@ -582,21 +644,17 @@ final class NetworkManager: NSObject, ObservableObject {
         body.appendFormField(boundary: boundary, name: "model", value: choice.model.rawValue)
         body.appendFormField(boundary: boundary, name: "effort", value: choice.effort.rawValue)
 
-        if !history.isEmpty {
-            var contextMessages: [[String: String]] = []
-            for turn in history {
-                contextMessages.append(["role": "user", "content": turn.question])
-                contextMessages.append(["role": "assistant", "content": turn.answer])
-            }
-            if let contextData = try? JSONSerialization.data(withJSONObject: contextMessages),
-               let contextString = String(data: contextData, encoding: .utf8) {
-                body.appendFormField(boundary: boundary, name: "context", value: contextString)
-            }
+        let past = NetworkManager.historyPayload(history)
+        if let context = past.contextJSON {
+            body.appendFormField(boundary: boundary, name: "context", value: context)
+        }
+        for (index, photo) in past.photos.enumerated() {
+            body.appendFormFile(boundary: boundary, name: "history_image", filename: "earlier\(index + 1).jpg", contentType: "image/jpeg", data: photo)
         }
 
         body.appendFormFile(boundary: boundary, name: "file", filename: fileURL.lastPathComponent, contentType: "audio/mp4", data: fileData)
-        if let imageData {
-            body.appendFormFile(boundary: boundary, name: "image", filename: "photo.jpg", contentType: "image/jpeg", data: imageData)
+        for (index, imageData) in imagesData.enumerated() {
+            body.appendFormFile(boundary: boundary, name: "image", filename: "photo\(index + 1).jpg", contentType: "image/jpeg", data: imageData)
         }
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
 
@@ -629,7 +687,7 @@ final class NetworkManager: NSObject, ObservableObject {
 
     // MARK: - Path 2: Split pipeline (BYOK)
 
-    private func splitPipeline(fileURL: URL, imageData: Data?, apiKey: String, history: [(question: String, answer: String)], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
+    private func splitPipeline(fileURL: URL, imagesData: [Data], apiKey: String, history: [ChatTurn], completion: @escaping (Result<VoiceResponse, Error>) -> Void) {
         callSTT(fileURL: fileURL) { [weak self] result in
             guard let self = self else { return }
             switch result {
@@ -640,9 +698,9 @@ final class NetworkManager: NSObject, ObservableObject {
                     completion(.failure(NetworkError.emptyTranscription)); return
                 }
                 let answer: (@escaping (Result<String, Error>) -> Void) -> Void = { cb in
-                    if let imageData {
+                    if !imagesData.isEmpty {
                         self.withContentRetry({ retryCB in
-                            self.callGeminiImage(imageData: imageData, text: questionText, apiKey: apiKey, history: history, voice: true, completion: retryCB)
+                            self.callGeminiImage(imagesData: imagesData, text: questionText, apiKey: apiKey, history: history, voice: true, completion: retryCB)
                         }, completion: cb)
                     } else {
                         self.callLLM(text: questionText, provider: self.aiProvider, apiKey: apiKey, history: history, voice: true, completion: cb)
@@ -740,7 +798,7 @@ final class NetworkManager: NSObject, ObservableObject {
     // One outer retry: `perform` already retries transient connection failures,
     // so this layer only covers content-level failures (a blocked or malformed
     // provider response) that a fresh request can still fix.
-    private func callLLM(text: String, provider: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+    private func callLLM(text: String, provider: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         withContentRetry({ cb in
             switch provider {
             case "openai":  self.callOpenAI(text: text, apiKey: apiKey, history: history, voice: voice, completion: cb)
@@ -772,7 +830,7 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callGemini(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+    private func callGemini(text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         let choice = LLMChoice.current
         guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
@@ -786,11 +844,7 @@ final class NetworkManager: NSObject, ObservableObject {
         // proxy logs, and error metadata.
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
-        var contents: [[String: Any]] = []
-        for turn in history {
-            contents.append(["role": "user", "parts": [["text": turn.question]]])
-            contents.append(["role": "model", "parts": [["text": turn.answer]]])
-        }
+        var contents = NetworkManager.historyPayload(history).geminiContents
         contents.append(["role": "user", "parts": [["text": text]]])
 
         let body: [String: Any] = [
@@ -829,7 +883,7 @@ final class NetworkManager: NSObject, ObservableObject {
         return texts.isEmpty ? nil : texts.joined()
     }
 
-    private func callGeminiImage(imageData: Data, text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+    private func callGeminiImage(imagesData: [Data], text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         let choice = LLMChoice.current
         guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
@@ -841,15 +895,13 @@ final class NetworkManager: NSObject, ObservableObject {
         request.timeoutInterval = choice.effort.requestTimeout
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
-        var contents: [[String: Any]] = []
-        for turn in history {
-            contents.append(["role": "user", "parts": [["text": turn.question]]])
-            contents.append(["role": "model", "parts": [["text": turn.answer]]])
+        var contents = NetworkManager.historyPayload(history).geminiContents
+        var parts: [[String: Any]] = imagesData.map {
+            ["inline_data": ["mime_type": "image/jpeg", "data": $0.base64EncodedString()]]
         }
-        contents.append(["role": "user", "parts": [
-            ["inline_data": ["mime_type": "image/jpeg", "data": imageData.base64EncodedString()]],
-            ["text": text]
-        ]])
+        let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        parts.append(["text": message.isEmpty ? NetworkManager.photoOnlyPrompt(count: imagesData.count) : message])
+        contents.append(["role": "user", "parts": parts])
 
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": NetworkManager.systemPrompt(voice: voice)]]],
@@ -873,7 +925,7 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callOpenAI(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+    private func callOpenAI(text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         guard let url = URL(string: "https://api.openai.com/v1/chat/completions") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -914,7 +966,7 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
-    private func callAnthropic(text: String, apiKey: String, history: [(question: String, answer: String)] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+    private func callAnthropic(text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
         guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
             completion(.failure(NetworkError.invalidURL)); return
         }
