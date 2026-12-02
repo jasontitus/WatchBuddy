@@ -1,5 +1,7 @@
 import PhotosUI
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the mic/speaker is doing. Whether a request is in flight is tracked
 /// separately (`isRequestInFlight`): typed questions can be answered while
@@ -37,7 +39,7 @@ struct InFlightMessage {
 
 struct ChatMessage: Identifiable {
     let id = UUID()
-    let role: String // "user" or "assistant"
+    let role: String // "user", "assistant", or "notice" (a note from the app)
     let text: String
     var audioURL: URL? = nil
     /// Thumbnails, not the uploaded photos: a conversation can hold many.
@@ -55,8 +57,6 @@ struct ContentView: View {
 
     @AppStorage("server_url") private var serverURL = "https://bell-elliptic-adella.ngrok-free.dev"
     @AppStorage("has_api_key") private var hasApiKey = false
-    @AppStorage(AIModel.storageKey) private var aiModel: AIModel = AIModel.defaultModel
-    @AppStorage(AIEffort.storageKey) private var aiEffort: AIEffort = AIEffort.defaultEffort
 
     @State private var appState: AppState = .idle
     @State private var triggerStopHaptic = false
@@ -71,6 +71,11 @@ struct ContentView: View {
     /// Photos picked from the library that are still loading (iCloud ones
     /// can take a while). Sending waits for them.
     @State private var loadingPhotos = 0
+    /// Bumped by New Conversation, so photos still loading then are dropped
+    /// instead of landing in the new conversation's composer.
+    @State private var conversationID = 0
+    /// False for a personal OpenAI/Anthropic key, which ignores the menu.
+    @State private var showModelMenu = true
     @State private var inFlight: InFlightMessage?
     @State private var showPhotoLibrary = false
     @State private var showCamera = false
@@ -84,6 +89,9 @@ struct ContentView: View {
     /// When the request now in flight was sent, for the live "Thinking" timer.
     @State private var requestStartedAt = Date()
     @Environment(\.scenePhase) private var scenePhase
+    #if DEBUG
+    @MainActor private static var didSeedPaste = false
+    #endif
 
     private var attachedImages: [UIImage] { attachments.map(\.image) }
 
@@ -173,7 +181,7 @@ struct ContentView: View {
         }
         .sensoryFeedback(.impact(weight: .medium), trigger: triggerStopHaptic)
         .onAppear {
-            network.fetchAccessKeyHash()
+            refreshModelMenu()
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-seedSampleChat"), chatMessages.isEmpty {
                 chatMessages = ChatMessage.samples
@@ -187,10 +195,18 @@ struct ContentView: View {
             if ProcessInfo.processInfo.arguments.contains("-seedAttachments"), attachments.isEmpty {
                 attachments = [.systemRed, .systemGreen, .systemBlue].map { PhotoAttachment(image: ChatMessage.swatch($0)) }
             }
+            // `-seedPaste` copies 7 photos and pastes them, as Paste Photo does
+            // (simulator only: it replaces the clipboard). Once per launch.
+            if ProcessInfo.processInfo.arguments.contains("-seedPaste"), !Self.didSeedPaste {
+                Self.didSeedPaste = true
+                UIPasteboard.general.images = [UIColor.systemRed, .systemOrange, .systemYellow, .systemGreen,
+                                               .systemBlue, .systemIndigo, .systemPurple].map { ChatMessage.swatch($0) }
+                pastePhoto()
+            }
             #endif
         }
         .onChange(of: serverURL) { _, _ in
-            network.fetchAccessKeyHash()
+            refreshModelMenu()
         }
         .onChange(of: player.isPlaying) { _, playing in
             // Audio can finish while a typed question is still being answered,
@@ -240,24 +256,31 @@ struct ContentView: View {
         }
     }
 
-    /// Loads all the picked photos at once, then adds them in the order they
-    /// were picked. Until then they hold their slots and sending waits, so a
-    /// slow iCloud photo can't miss the message it was picked for.
     private func loadPickedPhotos(_ items: [PhotosPickerItem]) {
-        loadingPhotos += items.count
+        loadPhotos(items.map { item in
+            { @Sendable in (try? await item.loadTransferable(type: Data.self)).flatMap { downsampledPhoto($0) } }
+        })
+    }
+
+    /// Loads photos (picked or pasted) at once, off the main thread, then adds
+    /// them in their original order. Until then they hold their slots and
+    /// sending waits, so a slow iCloud photo can't miss the message it was
+    /// picked for.
+    private func loadPhotos(_ loaders: [@Sendable () async -> UIImage?]) {
+        guard !loaders.isEmpty else { return }
+        loadingPhotos += loaders.count
+        let conversation = conversationID
         Task { @MainActor in
             let loaded = await withTaskGroup(of: (Int, UIImage?).self) { group in
-                for (index, item) in items.enumerated() {
-                    group.addTask {
-                        let data = try? await item.loadTransferable(type: Data.self)
-                        return (index, data.flatMap(UIImage.init(data:)))
-                    }
+                for (index, load) in loaders.enumerated() {
+                    group.addTask { (index, await load()) }
                 }
-                var images = [UIImage?](repeating: nil, count: items.count)
+                var images = [UIImage?](repeating: nil, count: loaders.count)
                 for await (index, image) in group { images[index] = image }
                 return images
             }
-            loadingPhotos -= items.count
+            loadingPhotos -= loaders.count
+            guard conversation == conversationID else { return }
             loaded.compactMap { $0 }.forEach(attach)
             let failed = loaded.filter { $0 == nil }.count
             if failed > 0 {
@@ -268,11 +291,21 @@ struct ContentView: View {
 
     // MARK: - Model menu
 
+    /// Refetches the server's key hash (as on every appearance, e.g. back from
+    /// Settings) and then shows the menu only where it applies.
+    private func refreshModelMenu() {
+        showModelMenu = network.modelChoiceApplies
+        network.fetchAccessKeyHash { _ in
+            DispatchQueue.main.async { showModelMenu = network.modelChoiceApplies }
+        }
+    }
+
     /// Chip under the message field for the model and how hard it thinks,
-    /// where other AI chat apps put it. Applies from the next question on.
+    /// where other AI chat apps put it. Applies from the next question on, for
+    /// this conversation only (see NetworkManager.model).
     private var modelMenu: some View {
         Menu {
-            Picker("Model", selection: $aiModel) {
+            Picker("Model", selection: $network.model) {
                 ForEach(AIModel.allCases) { model in
                     // Two Texts: the menu shows the second as a subtitle.
                     VStack {
@@ -285,7 +318,7 @@ struct ContentView: View {
             .pickerStyle(.inline)
 
             Section("Effort") {
-                Picker("Effort", selection: $aiEffort) {
+                Picker("Effort", selection: $network.effort) {
                     ForEach(AIEffort.allCases) { effort in
                         // Two Texts: the menu shows the second as a subtitle.
                         VStack {
@@ -301,9 +334,9 @@ struct ContentView: View {
             HStack(spacing: 5) {
                 Image(systemName: "sparkles")
                     .foregroundStyle(.blue)
-                Text(aiModel.title)
+                Text(network.model.title)
                     .fontWeight(.semibold)
-                Text("· \(aiEffort.title) effort")
+                Text("· \(network.effort.title) effort")
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
@@ -316,7 +349,7 @@ struct ContentView: View {
             .background(Capsule().fill(Color(.systemGray6)))
             .contentShape(Capsule())
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Model: \(aiModel.title), \(aiEffort.title) effort")
+            .accessibilityLabel("Model: \(network.model.title), \(network.effort.title) effort")
             .accessibilityHint("Choose the model and how hard it thinks")
         }
     }
@@ -457,8 +490,10 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             messageRow
             // Lined up under the message field (past the camera button).
-            modelMenu
-                .padding(.leading, 40)
+            if showModelMenu {
+                modelMenu
+                    .padding(.leading, 40)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -472,7 +507,7 @@ struct ContentView: View {
                 placeholder: attachedImages.isEmpty ? "Ask anything" : "Add a message (optional)",
                 text: $textInput,
                 onSubmit: sendTextMessage,
-                onPasteImage: { attach($0) }
+                onPastePhotos: pastePhotos
             )
 
             if canSendText {
@@ -525,9 +560,35 @@ struct ContentView: View {
             errorMessage = "No photo on the clipboard"
             return
         }
-        if let image = UIPasteboard.general.image {
-            attach(image)
+        pastePhotos()
+    }
+
+    /// Several photos can be copied at once (Photos, Files); `image` gives
+    /// only the first and `images` reads every one on the main thread, even
+    /// with 40 copied. This reads just the data of as many as there's room
+    /// for, and decodes them off the main thread like picked photos.
+    /// (`itemProviders` would avoid even that, but its loads fail with
+    /// "Cannot load representation of type public.png" for pasteboard items.)
+    private func pastePhotos() {
+        let pasteboard = UIPasteboard.general
+        let imageTypes = UIPasteboard.typeListImage.compactMap { $0 as? String }
+        let items = pasteboard.itemSet(withPasteboardTypes: imageTypes) ?? IndexSet()
+        guard !items.isEmpty else {
+            errorMessage = "Couldn't read the photo on the clipboard"
+            return
         }
+        let room = remainingPhotoSlots
+        let left = items.count - min(room, items.count)
+        if left > 0 {
+            errorMessage = "Up to \(NetworkManager.maxPhotosPerMessage) photos per message; "
+                + (left == 1 ? "1 photo wasn't added" : "\(left) photos weren't added")
+        }
+        let photos: [Data?] = items.prefix(room).map { index in
+            let item = IndexSet(integer: index)
+            let types = (pasteboard.types(forItemSet: item)?.first ?? []).filter(imageTypes.contains)
+            return types.lazy.compactMap { pasteboard.data(forPasteboardType: $0, inItemSet: item)?.first }.first
+        }
+        loadPhotos(photos.map { data in { @Sendable in data.flatMap { downsampledPhoto($0) } } })
     }
 
     private var remainingPhotoSlots: Int {
@@ -561,8 +622,11 @@ struct ContentView: View {
                 if !message.images.isEmpty {
                     photoStack(message.images, size: 220)
                 }
-                // Photos can be sent without a message.
-                if !message.text.isEmpty {
+                if message.role == "notice" {
+                    Text(message.text)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if !message.text.isEmpty {  // photos can be sent without a message
                     Text(message.text)
                         .font(.body)
                         .textSelection(.enabled)
@@ -709,7 +773,7 @@ struct ContentView: View {
                 Label("Stop", systemImage: "stop.circle.fill")
                     .font(.subheadline)
             }
-            .accessibilityHint("Stops waiting and puts your message back in the text box")
+            .accessibilityLabel("Stop waiting for the answer")
             Spacer(minLength: 20)
         }
         .padding(.horizontal, 16)
@@ -835,9 +899,9 @@ struct ContentView: View {
         }
     }
 
-    /// How a message with photos appears in the text-only history sent with
-    /// later questions ("[2 photos] Which fits better?"). The photos
-    /// themselves aren't resent; the answer carries what was in them forward.
+    /// How a message with photos appears in the history text sent with later
+    /// questions ("[2 photos] Which fits better?"). The most recent photos
+    /// are resent alongside (historyPhotos, NetworkManager.historyPayload).
     private func historyQuestion(_ text: String, photoCount: Int) -> String {
         guard photoCount > 0 else { return text }
         let tag = photoCount == 1 ? "[Photo]" : "[\(photoCount) photos]"
@@ -847,7 +911,7 @@ struct ContentView: View {
     /// Small copies of a message's photos kept with the history, so later
     /// questions can still see them (the most recent are resent).
     private func historyPhotos(_ images: [UIImage]) -> [Data] {
-        images.compactMap { downscaled($0, maxDimension: 768).jpegData(compressionQuality: 0.6) }
+        images.compactMap { jpeg(downscaled($0, maxDimension: 768), maxBytes: NetworkManager.maxHistoryPhotoBytes) }
     }
 
     /// Bubble-sized copy: 220pt at 3x.
@@ -868,11 +932,16 @@ struct ContentView: View {
     /// Puts a message that got no answer (stopped or failed) back in the
     /// composer, so it can be resent as is or after picking a faster model,
     /// and takes its bubble out so resending doesn't show it twice. If the
-    /// user has already started typing something else, the bubble stays and
-    /// the composer is left alone.
+    /// user has already started typing something else, the composer is left
+    /// alone and a note says the message wasn't answered.
     private func restoreUnanswered() {
         guard let message = inFlight else { return }
-        guard textInput.isEmpty, attachments.isEmpty, loadingPhotos == 0 else { return }
+        guard textInput.isEmpty, attachments.isEmpty, loadingPhotos == 0 else {
+            chatMessages.append(ChatMessage(role: "notice", text: message.bubbleID == nil
+                ? "Your spoken question wasn't answered. Ask again to retry."
+                : "Not answered. Send it again to retry."))
+            return
+        }
         if let id = message.bubbleID {
             chatMessages.removeAll { $0.id == id }
         }
@@ -941,7 +1010,21 @@ struct ContentView: View {
     }
 
     private func jpegForUpload(_ image: UIImage) -> Data? {
-        downscaled(image).jpegData(compressionQuality: 0.7)
+        jpeg(downscaled(image), maxBytes: NetworkManager.maxPhotoBytes)
+    }
+
+    /// JPEG at the best quality that fits in `maxBytes`, so five very detailed
+    /// photos (foliage, documents) can't push a request past the server's
+    /// size limit. Ordinary photos fit at the first quality.
+    private func jpeg(_ image: UIImage, maxBytes: Int) -> Data? {
+        for quality in [0.7, 0.55, 0.4, 0.3, 0.2] as [CGFloat] {
+            guard let data = image.jpegData(compressionQuality: quality) else { return nil }
+            if data.count <= maxBytes { return data }
+        }
+        // Still too big at the lowest quality: halve the size and try again.
+        let largest = max(image.size.width, image.size.height)
+        guard largest > 256 else { return image.jpegData(compressionQuality: 0.2) }
+        return jpeg(downscaled(image, maxDimension: largest / 2), maxBytes: maxBytes)
     }
 
     /// Cap the longest side so uploads stay small; Gemini doesn't benefit from
@@ -984,6 +1067,7 @@ struct ContentView: View {
 
     private func newConversation() {
         requestID += 1  // drop replies still in flight
+        conversationID += 1  // and photos still loading
         pendingSends = []
         isRequestInFlight = false
         player.stop()
@@ -996,6 +1080,9 @@ struct ContentView: View {
         errorMessage = nil
         playingMessageID = nil
         appState = .idle
+        // A model picked for the last conversation doesn't carry over.
+        network.model = .defaultModel
+        network.effort = .defaultEffort
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
@@ -1050,4 +1137,20 @@ extension ChatMessage {
 
 #Preview {
     ContentView()
+}
+
+/// Decodes a photo straight to at most `maxPixels` on its longest side, the
+/// upload size, without first decoding it at full resolution: a 48MP photo is
+/// ~190 MB decoded, and five of them on the main thread froze the app.
+nonisolated func downsampledPhoto(_ data: Data, maxPixels: Int = 1536) -> UIImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+    else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,  // apply EXIF rotation
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+    ]
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+    return UIImage(cgImage: image)
 }

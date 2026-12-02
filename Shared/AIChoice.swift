@@ -7,13 +7,9 @@ enum AIModel: String, CaseIterable, Identifiable {
     case neon = "gemini-4-neon"
     case carbon = "gemini-4-carbon"
 
-    static let storageKey = "ai_model"
+    /// What each conversation starts on (NetworkManager.model). The watch has
+    /// no menu, so it always uses this.
     static let defaultModel: AIModel = .hydrogen
-
-    /// The saved choice. The watch never sets one, so it gets the default.
-    static var current: AIModel {
-        UserDefaults.standard.string(forKey: storageKey).flatMap(AIModel.init) ?? defaultModel
-    }
 
     var id: String { rawValue }
 
@@ -41,12 +37,7 @@ enum AIEffort: String, CaseIterable, Identifiable {
     case medium
     case high
 
-    static let storageKey = "ai_effort"
     static let defaultEffort: AIEffort = .low
-
-    static var current: AIEffort {
-        UserDefaults.standard.string(forKey: storageKey).flatMap(AIEffort.init) ?? defaultEffort
-    }
 
     var id: String { rawValue }
 
@@ -75,14 +66,15 @@ enum AIEffort: String, CaseIterable, Identifiable {
         }
     }
 
-    /// How long the app waits for an answer. Covers the server's worst case at
-    /// this effort (retries plus its slowest allowed attempt) plus speech;
-    /// test_main.py checks this against the server's timeouts.
+    /// How long the app waits for an answer once the upload is done. Covers
+    /// the server's worst case at this effort (retries plus its slowest
+    /// allowed attempt) plus transcribing a spoken question and speaking the
+    /// answer; test_main.py checks this against the server's timeouts.
     var requestTimeout: TimeInterval {
         switch self {
-        case .low: return 80
-        case .medium: return 155
-        case .high: return 275
+        case .low: return 95
+        case .medium: return 170
+        case .high: return 290
         }
     }
 }

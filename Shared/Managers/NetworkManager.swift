@@ -10,6 +10,23 @@ struct VoiceResponse {
 
 final class NetworkManager: NSObject, ObservableObject {
 
+    /// Model and effort for this conversation, from the iPhone's model menu.
+    /// Deliberately not saved: every conversation (and every iPad window, each
+    /// with its own NetworkManager) starts on Fast, Low effort, so a slow model
+    /// picked for one hard question doesn't stick to every later chat.
+    @Published var model: AIModel = .defaultModel { didSet { storeChoice() } }
+    @Published var effort: AIEffort = .defaultEffort { didSet { storeChoice() } }
+
+    /// Requests are built in network callbacks (after the /health check), off
+    /// the main thread, so they read this locked copy, not the @Published pair.
+    private let choiceLock = NSLock()
+    private var choiceSnapshot = LLMChoice(model: .defaultModel, effort: .defaultEffort)
+    private func storeChoice() {
+        let latest = LLMChoice(model: model, effort: effort)
+        choiceLock.withLock { choiceSnapshot = latest }
+    }
+    private var currentChoice: LLMChoice { choiceLock.withLock { choiceSnapshot } }
+
     private let urlSession: URLSession = {
         let config = URLSessionConfiguration.default
         // The server sends nothing until the whole answer is ready: Gemini
@@ -27,14 +44,15 @@ final class NetworkManager: NSObject, ObservableObject {
     }()
 
     /// For medium/high effort answers, which can legitimately take up to
-    /// `AIEffort.requestTimeout` (275s): the session's resource timeout caps
-    /// the whole task, so the 120s session above would cut them off. Kept
-    /// separate so an offline device still gives up on ordinary requests
-    /// after 120s.
+    /// `AIEffort.requestTimeout` (290s) after the upload: the session's
+    /// resource timeout caps the whole task, upload included, so the 120s
+    /// session above would cut them off. 420s leaves over two minutes for
+    /// uploading 5 photos on a slow connection. Kept separate so an offline
+    /// device still gives up on ordinary requests after 120s.
     private let longURLSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForResource = 420
         config.httpAdditionalHeaders = ["ngrok-skip-browser-warning": "true"]
         config.waitsForConnectivity = true
         return URLSession(configuration: config)
@@ -42,14 +60,19 @@ final class NetworkManager: NSObject, ObservableObject {
 
     /// A request's own `timeoutInterval` overrides the session's 60s idle
     /// timeout (checked: a 90s request survives a 75s wait in a 60s session),
-    /// but not the session's resource timeout, so anything that may run past
-    /// 90s goes to the long session.
+    /// but not the session's resource timeout, so anything that may wait more
+    /// than 100s goes to the long session (low effort, 95s, stays short).
     private func session(for request: URLRequest) -> URLSession {
-        request.timeoutInterval > 90 ? longURLSession : urlSession
+        request.timeoutInterval > 100 ? longURLSession : urlSession
     }
 
     /// Photos per message; the server's MAX_IMAGES (tested).
     static let maxPhotosPerMessage = 5
+    /// Largest JPEG for a photo being sent, and for an earlier photo resent
+    /// with the history. With the counts above, a request stays under the
+    /// server's MAX_BODY_BYTES even for very detailed photos (tested).
+    static let maxPhotoBytes = 1_200_000
+    static let maxHistoryPhotoBytes = 300_000
     /// Earlier photos resent with the history, most recent first; the
     /// server's MAX_HISTORY_IMAGES (tested).
     static let maxHistoryPhotos = 5
@@ -162,13 +185,11 @@ final class NetworkManager: NSObject, ObservableObject {
     private static let voicePrompt = "You are a helpful voice assistant on an Apple Watch and iPhone. Your reply is read aloud, so answer in 2-4 natural spoken sentences: enough to actually answer the question, never padded. Never use markdown, lists, or special formatting."
     private static let textPrompt = "You are a helpful assistant in a chat app on an iPhone and Apple Watch. Lead with the direct answer, then give the useful detail: usually one to three short paragraphs, longer only when the question genuinely needs it (step-by-step instructions, comparisons). Use plain text only: no markdown symbols such as ** or #. For a list, put each item on its own line starting with \"- \"."
 
-    /// Model and effort from the model menu (AIChoice.swift). Read when each
-    /// request is built, so a change applies to the next question.
+    /// Model and effort for one request (AIChoice.swift), captured when the
+    /// request is built, so a change applies from the next question on.
     private struct LLMChoice {
         let model: AIModel
         let effort: AIEffort
-
-        static var current: LLMChoice { LLMChoice(model: .current, effort: .current) }
 
         var geminiURL: URL? {
             URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")
@@ -445,6 +466,14 @@ final class NetworkManager: NSObject, ObservableObject {
         }
     }
 
+    /// Whether the model menu does anything. It picks Gemini models, which
+    /// the server uses and so does a personal Gemini key; a personal OpenAI or
+    /// Anthropic key ignores it. Until the server's key hash is known, assume
+    /// it applies rather than hide it from a server-key user.
+    var modelChoiceApplies: Bool {
+        aiProvider == "gemini" || cachedAccessKeyHash == nil || isTrustedKey
+    }
+
     private var isTrustedKey: Bool {
         guard let serverHash = cachedAccessKeyHash, !serverHash.isEmpty else { return false }
         let key = apiKey
@@ -528,7 +557,7 @@ final class NetworkManager: NSObject, ObservableObject {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
-        let choice = LLMChoice.current
+        let choice = currentChoice
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -573,7 +602,7 @@ final class NetworkManager: NSObject, ObservableObject {
             completion(.failure(NetworkError.invalidURL)); return
         }
 
-        let choice = LLMChoice.current
+        let choice = currentChoice
         let boundary = UUID().uuidString
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -636,7 +665,7 @@ final class NetworkManager: NSObject, ObservableObject {
             return
         }
 
-        let choice = LLMChoice.current
+        let choice = currentChoice
         request.timeoutInterval = choice.effort.requestTimeout
 
         var body = Data()
@@ -831,7 +860,7 @@ final class NetworkManager: NSObject, ObservableObject {
     }
 
     private func callGemini(text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
-        let choice = LLMChoice.current
+        let choice = currentChoice
         guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
         }
@@ -884,7 +913,7 @@ final class NetworkManager: NSObject, ObservableObject {
     }
 
     private func callGeminiImage(imagesData: [Data], text: String, apiKey: String, history: [ChatTurn] = [], voice: Bool, completion: @escaping (Result<String, Error>) -> Void) {
-        let choice = LLMChoice.current
+        let choice = currentChoice
         guard let url = choice.geminiURL else {
             completion(.failure(NetworkError.invalidURL)); return
         }

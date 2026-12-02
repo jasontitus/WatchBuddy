@@ -995,6 +995,13 @@ def _swift_switch(var_name: str) -> dict:
     return {k: float(v) for k, v in re.findall(r"case \.(\w+): return (-?[\d.]+)", block)}
 
 
+def _swift_code(src):
+    """Swift source without // comments (not touching "https://" in strings),
+    so a commented-out line can't satisfy a check."""
+    import re
+    return re.sub(r"(^|[ \t])//[^\n]*", r"\1", src, flags=re.M)
+
+
 class TestModelChoiceInSyncWithApp:
     """The iPhone sends these values (and BYOK uses them directly), so the
     Swift lists must match the server's allowlist exactly."""
@@ -1025,24 +1032,53 @@ class TestModelChoiceInSyncWithApp:
         assert (sent.model, sent.thinking_budget) == (blank.model, blank.thinking_budget)
         assert blank.attempt_timeout == main.LLM_ATTEMPT_TIMEOUT_SECONDS
 
+    def test_each_conversation_starts_on_the_defaults(self):
+        """A model picked for one conversation must not stick to later ones
+        (or to other iPad windows): the choice lives on each NetworkManager,
+        starts at the defaults, is never saved, every request uses it, and New
+        Conversation puts it back."""
+        import re
+        root = AI_CHOICE_SWIFT.parent.parent
+        code = lambda rel: _swift_code((root / rel).read_text())
+        choice, network = code("Shared/AIChoice.swift"), code("Shared/Managers/NetworkManager.swift")
+        content = code("WatchAI/ContentView.swift")
+        for src in (choice, network, content):
+            assert not re.search(r"(UserDefaults|AppStorage|SceneStorage)[^\n]*(AIModel|AIEffort|ai_model|ai_effort)", src)
+        assert not re.search(r"(storageKey|static var current)", choice)
+        assert re.search(r"@Published var model: AIModel = \.defaultModel\b", network)
+        assert re.search(r"@Published var effort: AIEffort = \.defaultEffort\b", network)
+        # Every request reads the locked copy, which every change refreshes.
+        uses = re.findall(r"let choice = ([^\n]+)", network)
+        assert len(uses) >= 5 and set(uses) == {"currentChoice"}, uses
+        for name in ("model", "effort"):
+            assert re.search(rf"@Published var {name}: \w+ = [^\n]*\{{ didSet {{ storeChoice\(\) }} }}", network)
+        store = re.search(r"func storeChoice\(\) \{.*?\n    \}", network, re.S).group(0)
+        assert "LLMChoice(model: model, effort: effort)" in store and "choiceSnapshot = latest" in store
+        new_chat = re.search(r"func newConversation\(\) \{.*?\n    \}", content, re.S).group(0)
+        assert re.search(r"network\.model = (AIModel)?\.defaultModel\b", new_chat)
+        assert re.search(r"network\.effort = (AIEffort)?\.defaultEffort\b", new_chat)
+        assert "selection: $network.model" in content and "selection: $network.effort" in content
+
     @pytest.mark.parametrize("effort", ["low", "medium", "high"])
     def test_app_waits_longer_than_server_worst_case(self, effort):
         """Worst case on the server: a failure just before the retry cutoff,
-        the longest backoff, then a full attempt at this effort, plus speech
-        for a voice answer. The app must still be waiting."""
+        the longest backoff, then a full attempt at this effort, plus
+        transcribing a spoken question (Whisper runs one at a time) and
+        speaking the answer. The app must still be waiting."""
         import main
-        tts_allowance = 10
+        stt_allowance, tts_allowance = 15, 10
         worst = (main.LLM_RETRY_CUTOFF_SECONDS
                  + main.LLM_BACKOFF_SECONDS * 2 ** (main.LLM_MAX_ATTEMPTS - 2)
                  + main.EFFORT_ATTEMPT_TIMEOUT_SECONDS[effort]
-                 + tts_allowance)
+                 + stt_allowance + tts_allowance)
         assert worst <= _swift_switch("requestTimeout")[effort]
 
     @pytest.mark.parametrize("effort", ["low", "medium", "high"])
     def test_each_request_goes_to_a_session_that_allows_it(self, effort):
         """URLSession's resource timeout caps a whole task (a request's own
         timeoutInterval does not lift it), so whichever session
-        session(for:) picks for this effort must allow its requestTimeout."""
+        session(for:) picks for this effort must allow its requestTimeout
+        plus time to upload (5 photos on a slow connection)."""
         import re
         swift = (pathlib.Path(__file__).parent.parent / "Shared/Managers/NetworkManager.swift").read_text()
         short_session = swift[swift.index("private let urlSession"):swift.index("private let longURLSession")]
@@ -1051,7 +1087,50 @@ class TestModelChoiceInSyncWithApp:
         threshold = float(re.search(r"request\.timeoutInterval > (\d+) \? longURLSession : urlSession", swift).group(1))
         timeout = _swift_switch("requestTimeout")[effort]
         chosen = long_session if timeout > threshold else short_session
-        assert timeout <= resource(chosen)
+        upload_allowance = 25
+        assert timeout + upload_allowance <= resource(chosen)
+
+    def test_largest_photo_request_fits_the_body_limit(self):
+        """5 photos plus 5 earlier ones, each at the app's JPEG size cap,
+        plus audio and history text, must fit MAX_BODY_BYTES; /v1/text sends
+        the earlier photos as base64 (4/3 larger). The app must use the caps."""
+        import re
+        import main
+        root = pathlib.Path(__file__).parent.parent
+        network = _swift_code((root / "Shared/Managers/NetworkManager.swift").read_text())
+        content = _swift_code((root / "WatchAI/ContentView.swift").read_text())
+        const = lambda name: int(re.search(rf"static let {name} = ([\d_]+)", network).group(1).replace("_", ""))
+        photos = const("maxPhotosPerMessage") * const("maxPhotoBytes")
+        history = const("maxHistoryPhotos") * const("maxHistoryPhotoBytes")
+        audio_and_text = 1_500_000
+        assert photos + history + audio_and_text <= main.MAX_BODY_BYTES
+        assert history * 4 / 3 + audio_and_text <= main.MAX_BODY_BYTES
+        upload = re.search(r"func jpegForUpload\(.*?\n    \}", content, re.S).group(0)
+        assert "maxBytes: NetworkManager.maxPhotoBytes" in upload
+        past = re.search(r"func historyPhotos\(.*?\n    \}", content, re.S).group(0)
+        assert "maxBytes: NetworkManager.maxHistoryPhotoBytes" in past
+        assert not re.search(r"jpegData\(compressionQuality", upload + past)
+
+    def test_field_names_and_history_cap_match_server(self):
+        """A renamed field is silently ignored (photos dropped, only a log
+        line), so the names the app sends must be the server's parameters."""
+        import inspect
+        import re
+        import main
+        root = pathlib.Path(__file__).parent.parent
+        network = _swift_code((root / "Shared/Managers/NetworkManager.swift").read_text())
+        content = _swift_code((root / "WatchAI/ContentView.swift").read_text())
+        sent_files = set(re.findall(r'appendFormFile\(boundary: boundary, name: "(\w+)"', network))
+        sent_fields = set(re.findall(r'appendFormField\(boundary: boundary, name: "(\w+)"', network))
+        chat = set(inspect.signature(main.chat).parameters)
+        image = set(inspect.signature(main.image_chat).parameters)
+        assert sent_files <= chat | image and sent_fields <= chat | image
+        assert {"image", "history_image", "file"} <= sent_files
+        assert {"image", "history_image", "file"} <= chat and {"file", "history_image"} <= image
+        assert '"history_images"' in network and "history_images" in main.TextChatRequest.model_fields
+        assert 'question["images"]' in network and 'msg.get("images"' in inspect.getsource(main.parse_history)
+        turns = int(re.search(r"private let maxHistoryTurns = (\d+)", content).group(1))
+        assert turns == main.MAX_HISTORY_TURNS
 
 
 class TestResolveLLMChoice:

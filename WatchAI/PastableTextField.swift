@@ -3,12 +3,12 @@ import UIKit
 
 /// The message field. A plain SwiftUI `TextField` can't accept images, so this
 /// wraps a `UITextField` whose Paste menu item also appears when the clipboard
-/// holds a photo or screenshot, and hands that image to `onPasteImage`.
+/// holds photos or screenshots, and calls `onPastePhotos` to read them.
 struct PastableTextField: UIViewRepresentable {
     let placeholder: String
     @Binding var text: String
     var onSubmit: () -> Void
-    var onPasteImage: (UIImage) -> Void
+    var onPastePhotos: () -> Void
 
     func makeUIView(context: Context) -> ImagePastingTextField {
         let field = ImagePastingTextField()
@@ -40,7 +40,7 @@ struct PastableTextField: UIViewRepresentable {
         context.coordinator.parent = self
         if field.text != text { field.text = text }
         if field.placeholder != placeholder { field.placeholder = placeholder }
-        field.onPasteImage = onPasteImage
+        field.onPastePhotos = onPastePhotos
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -64,7 +64,7 @@ struct PastableTextField: UIViewRepresentable {
 }
 
 final class ImagePastingTextField: UITextField {
-    var onPasteImage: ((UIImage) -> Void)?
+    var onPastePhotos: (() -> Void)?
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         // `hasImages` only inspects types, so it doesn't trigger the
@@ -77,11 +77,13 @@ final class ImagePastingTextField: UITextField {
 
     override func paste(_ sender: Any?) {
         let pasteboard = UIPasteboard.general
-        guard pasteboard.hasImages, let image = pasteboard.image else {
+        guard pasteboard.hasImages else {
             super.paste(sender)
             return
         }
-        onPasteImage?(image)
+        // Several photos copied together arrive as one paste; the receiver
+        // reads as many as it has room for (`image` would give just the first).
+        onPastePhotos?()
         // Text copied alongside the image (Notes, Messages) is pasted too, but
         // not the source URL Safari attaches to a copied image.
         if pasteboard.hasStrings && !pasteboard.hasURLs {

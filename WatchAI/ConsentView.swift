@@ -22,13 +22,13 @@ struct ConsentView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     Label {
-                        Text("Transcribed Text")
+                        Text("Messages and Photos")
                             .font(.body).bold()
                     } icon: {
                         Image(systemName: "brain")
                             .foregroundColor(.purple)
                     }
-                    Text("Your transcribed text is sent to a third-party AI service to generate a response. The AI provider is one of:")
+                    Text("Your transcribed or typed messages, and any photos you add, are sent to a third-party AI service to generate a response. The AI provider is one of:")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                     VStack(alignment: .leading, spacing: 4) {
@@ -43,6 +43,13 @@ struct ConsentView: View {
                 .padding(12)
                 .background(Color.secondary.opacity(0.1))
                 .cornerRadius(12)
+
+                dataRow(
+                    icon: "photo.on.rectangle",
+                    color: .teal,
+                    title: "Photos",
+                    detail: "Photos you take, pick or paste are sent to the server you configure in Settings and to the AI provider to answer your question. The most recent photos in a conversation are sent again with later questions so the AI can refer back to them."
+                )
 
                 dataRow(
                     icon: "speaker.wave.2.fill",
